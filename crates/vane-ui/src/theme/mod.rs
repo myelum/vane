@@ -4,6 +4,7 @@
 //! guaranteeing that OS accessibility overrides (High Contrast, Reduced Transparency,
 //! Reduced Motion) always take precedence over user cosmetic preferences.
 
+pub mod contrast;
 pub mod metrics;
 pub mod motion;
 pub mod palette;

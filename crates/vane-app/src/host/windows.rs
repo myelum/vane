@@ -12,14 +12,15 @@
 use std::ffi::c_void;
 use std::mem::size_of_val;
 use std::ptr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use vane_ui::summon::{
-    BASE_DPI, FocusOutcome, HostCommand, HostCommander, HotkeyAttempt, HotkeyChoice,
-    MonitorWorkArea, NativeWindowHandle, RectPx, WindowHost, resolve_hotkey_registration,
+    BASE_DPI, FALLBACK_HOTKEY_LABEL, FocusOutcome, HostCommand, HostCommander, HotkeyChoice,
+    HotkeyRegistration, MonitorWorkArea, NativeWindowHandle, PREFERRED_HOTKEY_LABEL, RectPx,
+    WindowHost,
 };
 use vane_ui::theme::SystemAccessibility;
 use windows_sys::Win32::Foundation::{ERROR_HOTKEY_ALREADY_REGISTERED, GetLastError, HWND, POINT};
@@ -36,12 +37,12 @@ use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
-    UnregisterHotKey, VK_SPACE,
+    UnregisterHotKey,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetMessageW, HWND_TOPMOST, IsWindowVisible, MSG,
     PostThreadMessageW, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SW_HIDE, SW_SHOW,
-    SWP_NOACTIVATE, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_HOTKEY, WM_QUIT,
+    SWP_NOACTIVATE, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_APP, WM_HOTKEY, WM_QUIT,
 };
 use windows_sys::core::BOOL;
 
@@ -51,6 +52,8 @@ use crate::settings::rebind::{
 };
 
 const HOTKEY_ID: i32 = 1;
+const WM_HOTKEY_OP: u32 = WM_APP + 2;
+const HOTKEY_OP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Win32 [`WindowHost`] driving Vane's pre-created hidden frameless popup window.
 #[derive(Debug, Default)]
@@ -130,6 +133,74 @@ impl WindowHost for WindowsHost {
     }
 }
 
+enum HotkeyOp {
+    Register {
+        binding: HotkeyBinding,
+        reply: mpsc::SyncSender<Result<HotkeyHandle, HotkeyRegError>>,
+    },
+    Unregister {
+        handle: HotkeyHandle,
+        reply: mpsc::SyncSender<Result<(), HotkeyRegError>>,
+    },
+}
+
+/// Thread-safe proxy forwarding [`HotkeyRegistrar`] calls onto the Win32 hotkey pump thread.
+pub struct HotkeyThreadRegistrar {
+    thread_id: Arc<AtomicU32>,
+    op_tx: mpsc::SyncSender<HotkeyOp>,
+}
+
+impl HotkeyThreadRegistrar {
+    fn wake_hotkey_thread(&self) {
+        let tid = self.thread_id.load(Ordering::Acquire);
+        if tid != 0 {
+            // SAFETY: Posting `WM_HOTKEY_OP` wakes `GetMessageW` on our own hotkey pump thread.
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_HOTKEY_OP, 0, 0);
+            }
+        }
+    }
+}
+
+impl HotkeyRegistrar for HotkeyThreadRegistrar {
+    fn register(&mut self, binding: HotkeyBinding) -> Result<HotkeyHandle, HotkeyRegError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.op_tx
+            .try_send(HotkeyOp::Register {
+                binding,
+                reply: reply_tx,
+            })
+            .map_err(|_| HotkeyRegError::OsError(0))?;
+        self.wake_hotkey_thread();
+        reply_rx
+            .recv_timeout(HOTKEY_OP_TIMEOUT)
+            .map_err(|_| HotkeyRegError::OsError(0))?
+    }
+
+    fn unregister(&mut self, handle: HotkeyHandle) -> Result<(), HotkeyRegError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.op_tx
+            .try_send(HotkeyOp::Unregister {
+                handle,
+                reply: reply_tx,
+            })
+            .map_err(|_| HotkeyRegError::OsError(0))?;
+        self.wake_hotkey_thread();
+        reply_rx
+            .recv_timeout(HOTKEY_OP_TIMEOUT)
+            .map_err(|_| HotkeyRegError::OsError(0))?
+    }
+}
+
+/// Initial active shortcut registered when [`HotkeyListener`] starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InitialHotkey {
+    /// Active global shortcut registered with Win32.
+    pub binding: HotkeyBinding,
+    /// Slot handle bound on the hotkey message-pump thread.
+    pub handle: HotkeyHandle,
+}
+
 /// Owned background thread listening for Vane's global Windows summon hotkey (`WM_HOTKEY`).
 pub struct HotkeyListener {
     thread_id: Arc<AtomicU32>,
@@ -137,17 +208,31 @@ pub struct HotkeyListener {
 }
 
 impl HotkeyListener {
-    /// Spawn the dedicated Win32 hotkey message-pump thread and deliver events via `commander`.
-    pub fn spawn(commander: HostCommander) -> std::io::Result<Self> {
+    /// Spawn the Win32 hotkey thread with `initial`, returning a live transactional registrar.
+    pub fn spawn_with_binding(
+        commander: HostCommander,
+        initial: HotkeyBinding,
+    ) -> std::io::Result<(Self, HotkeyThreadRegistrar, Option<InitialHotkey>)> {
         let thread_id = Arc::new(AtomicU32::new(0));
         let shared_tid = Arc::clone(&thread_id);
+        let (op_tx, op_rx) = mpsc::sync_channel::<HotkeyOp>(8);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Option<InitialHotkey>>(1);
         let join = thread::Builder::new()
             .name("vane-hotkey".to_owned())
-            .spawn(move || run_hotkey_loop(commander, shared_tid))?;
-        Ok(Self {
-            thread_id,
-            join: Some(join),
-        })
+            .spawn(move || run_hotkey_loop(commander, initial, shared_tid, op_rx, ready_tx))?;
+        let active = ready_rx.recv_timeout(HOTKEY_OP_TIMEOUT).ok().flatten();
+        let registrar = HotkeyThreadRegistrar {
+            thread_id: Arc::clone(&thread_id),
+            op_tx,
+        };
+        Ok((
+            Self {
+                thread_id,
+                join: Some(join),
+            },
+            registrar,
+            active,
+        ))
     }
 }
 
@@ -166,24 +251,25 @@ impl Drop for HotkeyListener {
     }
 }
 
-fn run_hotkey_loop(commander: HostCommander, shared_tid: Arc<AtomicU32>) {
+fn run_hotkey_loop(
+    commander: HostCommander,
+    initial: HotkeyBinding,
+    shared_tid: Arc<AtomicU32>,
+    op_rx: mpsc::Receiver<HotkeyOp>,
+    ready_tx: mpsc::SyncSender<Option<InitialHotkey>>,
+) {
     // SAFETY: `GetCurrentThreadId` returns the current Win32 thread identifier.
     let tid = unsafe { GetCurrentThreadId() };
     shared_tid.store(tid, Ordering::Release);
 
-    // Note: `RegisterHotKey(MOD_ALT, VK_SPACE)` intentionally takes over the Windows system
-    // window menu without reporting a conflict; `ERROR_HOTKEY_ALREADY_REGISTERED` is only
-    // returned when another app already registered `Alt+Space`, in which case we fall back to
-    // `Ctrl+Alt+Space`.
-    let registration = resolve_hotkey_registration(try_register_choice);
-    let _ = commander.try_send(HostCommand::HotkeyStatus(registration));
-    if matches!(
-        registration,
-        vane_ui::summon::HotkeyRegistration::Unavailable
-    ) {
-        tracing::warn!("both Alt+Space and Ctrl+Alt+Space are unavailable");
-        return;
+    let mut registrar = Win32HotkeyRegistrar::new();
+    let mut live_handles: Vec<HotkeyHandle> = Vec::new();
+    let (registration, active) = register_startup_hotkey(&mut registrar, initial);
+    if let Some(slot) = active {
+        live_handles.push(slot.handle);
     }
+    let _ = commander.try_send(HostCommand::HotkeyStatus(registration));
+    let _ = ready_tx.send(active);
 
     // SAFETY: `MSG` is plain old data; all zeroes is a valid initial value.
     let mut message: MSG = unsafe { std::mem::zeroed() };
@@ -192,38 +278,86 @@ fn run_hotkey_loop(commander: HostCommander, shared_tid: Arc<AtomicU32>) {
         if message.message == WM_HOTKEY {
             let received_at = Instant::now();
             let _ = commander.try_send(HostCommand::ToggleSummon { received_at });
+        } else if message.message == WM_HOTKEY_OP {
+            drain_hotkey_ops(&op_rx, &mut registrar, &mut live_handles);
         }
     }
 
-    // SAFETY: Unregisters the shortcut bound to this thread's null-HWND message queue.
-    unsafe {
-        let _ = UnregisterHotKey(ptr::null_mut(), HOTKEY_ID);
+    for handle in live_handles {
+        let _ = registrar.unregister(handle);
     }
 }
 
-fn try_register_choice(choice: HotkeyChoice) -> HotkeyAttempt {
-    let modifiers: HOT_KEY_MODIFIERS = match choice {
-        HotkeyChoice::Primary => MOD_ALT,
-        HotkeyChoice::Fallback => MOD_CONTROL | MOD_ALT,
-    };
-    // SAFETY: Passing a null HWND binds the hotkey to this dedicated thread's message queue.
-    let ok = unsafe {
-        RegisterHotKey(
-            ptr::null_mut(),
-            HOTKEY_ID,
-            modifiers | MOD_NOREPEAT,
-            u32::from(VK_SPACE),
-        )
-    };
-    if ok != 0 {
-        return HotkeyAttempt::Registered;
+fn register_startup_hotkey(
+    registrar: &mut Win32HotkeyRegistrar,
+    initial: HotkeyBinding,
+) -> (HotkeyRegistration, Option<InitialHotkey>) {
+    // Note: `RegisterHotKey(MOD_ALT, VK_SPACE)` intentionally takes over the Windows system
+    // window menu without reporting a conflict; `ERROR_HOTKEY_ALREADY_REGISTERED` is only
+    // returned when another app already registered `Alt+Space`, in which case we fall back to
+    // `Ctrl+Alt+Space`.
+    match registrar.register(initial) {
+        Ok(handle) => (
+            HotkeyRegistration::Registered(HotkeyChoice::Primary),
+            Some(InitialHotkey {
+                binding: initial,
+                handle,
+            }),
+        ),
+        Err(HotkeyRegError::AlreadyRegistered) if initial == HotkeyBinding::primary_default() => {
+            let fallback = HotkeyBinding::fallback_default();
+            match registrar.register(fallback) {
+                Ok(handle) => (
+                    HotkeyRegistration::ConflictFallback {
+                        preferred: PREFERRED_HOTKEY_LABEL,
+                        active: FALLBACK_HOTKEY_LABEL,
+                    },
+                    Some(InitialHotkey {
+                        binding: fallback,
+                        handle,
+                    }),
+                ),
+                Err(_) => (HotkeyRegistration::Unavailable, None),
+            }
+        }
+        Err(_) => {
+            let fallback = HotkeyBinding::fallback_default();
+            if initial != fallback
+                && let Ok(handle) = registrar.register(fallback)
+            {
+                return (
+                    HotkeyRegistration::Registered(HotkeyChoice::Fallback),
+                    Some(InitialHotkey {
+                        binding: fallback,
+                        handle,
+                    }),
+                );
+            }
+            (HotkeyRegistration::Unavailable, None)
+        }
     }
-    // SAFETY: Reads thread-local Win32 error code immediately after failed `RegisterHotKey`.
-    let err = unsafe { GetLastError() };
-    if err == ERROR_HOTKEY_ALREADY_REGISTERED {
-        HotkeyAttempt::AlreadyRegistered
-    } else {
-        HotkeyAttempt::Failed(err)
+}
+
+fn drain_hotkey_ops(
+    op_rx: &mpsc::Receiver<HotkeyOp>,
+    registrar: &mut Win32HotkeyRegistrar,
+    live_handles: &mut Vec<HotkeyHandle>,
+) {
+    while let Ok(op) = op_rx.try_recv() {
+        match op {
+            HotkeyOp::Register { binding, reply } => {
+                let res = registrar.register(binding);
+                if let Ok(handle) = res {
+                    live_handles.push(handle);
+                }
+                let _ = reply.send(res);
+            }
+            HotkeyOp::Unregister { handle, reply } => {
+                let res = registrar.unregister(handle);
+                live_handles.retain(|h| *h != handle);
+                let _ = reply.send(res);
+            }
+        }
     }
 }
 

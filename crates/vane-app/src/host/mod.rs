@@ -22,20 +22,25 @@ use vane_ui::panel::{
 #[cfg(not(windows))]
 use vane_ui::summon::{FocusOutcome, MonitorWorkArea, NativeWindowHandle, RectPx};
 use vane_ui::summon::{
-    HostCommander, PanelUpdate, PanelUpdater, ResidentConfig, WindowHost, run_resident,
+    HostCommand, HostCommander, PanelUpdate, PanelUpdater, ResidentConfig, WindowHost, run_resident,
 };
-#[cfg(not(windows))]
-use vane_ui::theme::SystemAccessibility;
-use vane_ui::theme::{Appearance, BackdropPreference, ThemeChoice};
+use vane_ui::theme::{BackdropPreference, SystemAccessibility, ThemeChoice};
+use vane_ui::workbench::{WorkbenchCommand, WorkbenchCommandCallback, WorkbenchUpdate};
 
 use crate::dispatch::{ActionDispatcher, DispatchOutcome};
-use crate::local::roots::SystemPlaceholderDetector;
+use crate::index::IndexClient;
+use crate::local::roots::{ApprovedRoots, SystemPlaceholderDetector};
+use crate::local::{FileRouter, LocalFiles};
 use crate::preview::PreviewLoader;
 use crate::search::{SearchCoordinator, SearchPatch, SearchProvider};
+use crate::settings::{
+    FallbackHotkeyRegistrar, HotkeyRegistrar, LaunchSettings, SettingsController, SettingsStore,
+};
 
 const ACTION_CHANNEL_CAPACITY: usize = 16;
 const QUERY_CHANNEL_CAPACITY: usize = 16;
 const PREVIEW_CHANNEL_CAPACITY: usize = 16;
+const SETTINGS_CHANNEL_CAPACITY: usize = 16;
 const TELEMETRY_CHANNEL_CAPACITY: usize = 64;
 const COORDINATOR_WAIT_SLICE: Duration = Duration::from_millis(25);
 
@@ -72,12 +77,10 @@ pub fn launch_resident(options: ResidentOptions) {
 
     let host = create_platform_host();
     let accessibility = host.system_accessibility();
-    let appearance = Appearance {
-        choice: options.theme,
-        backdrop: options.backdrop,
-        user_reduce_motion: options.reduce_motion,
-        accessibility,
-    };
+    let controller = load_initial_settings(options, accessibility);
+    let appearance = controller.appearance();
+    let workbench_initial = controller.snapshot();
+    let initial_hotkey = controller.settings().hotkey;
 
     let (query_tx, query_rx) = mpsc::sync_channel::<QueryRequest>(QUERY_CHANNEL_CAPACITY);
     let on_query: QueryCallback = Arc::new(move |revision, raw, scope, _intent| {
@@ -98,6 +101,13 @@ pub fn launch_resident(options: ResidentOptions) {
         let _ = action_tx.try_send(request.clone());
     });
 
+    let (settings_tx, settings_rx) = mpsc::sync_channel::<SettingsMsg>(SETTINGS_CHANNEL_CAPACITY);
+    let wb_settings_tx = settings_tx.clone();
+    let on_workbench_command: WorkbenchCommandCallback = Arc::new(move |command| {
+        let _ = wb_settings_tx.try_send(SettingsMsg::Command(command));
+    });
+
+    let host_for_ready = Arc::clone(&host);
     let config = ResidentConfig {
         host,
         appearance,
@@ -107,11 +117,25 @@ pub fn launch_resident(options: ResidentOptions) {
         on_activate: None,
         on_action: Some(on_action),
         on_preview_request: Some(on_preview_request),
+        workbench_initial: Some(workbench_initial),
+        on_workbench_command: Some(on_workbench_command),
         on_ready: Some(Box::new(move |commander, updater, _handle| {
-            start_dispatch_pump(action_rx, commander.clone(), updater.clone());
+            let platform_registrar = start_platform_listeners(
+                commander.clone(),
+                host_for_ready,
+                initial_hotkey,
+                settings_tx,
+            );
+            start_settings_pump(
+                controller,
+                settings_rx,
+                platform_registrar,
+                commander.clone(),
+                updater.clone(),
+            );
+            start_dispatch_pump(action_rx, commander, updater.clone());
             start_preview_pump(preview_rx, updater.clone());
             start_search_pump(query_rx, updater);
-            start_platform_listeners(commander);
             let ready_us = started_at.elapsed().as_micros();
             tracing::info!(
                 target: "vane::telemetry",
@@ -122,6 +146,68 @@ pub fn launch_resident(options: ResidentOptions) {
     };
 
     run_resident(config);
+}
+
+fn load_initial_settings(
+    options: ResidentOptions,
+    accessibility: SystemAccessibility,
+) -> SettingsController {
+    match SettingsStore::default_path() {
+        Some(path) => SettingsController::load(SettingsStore::new(path), accessibility),
+        None => SettingsController::in_memory(
+            LaunchSettings {
+                theme: options.theme.into(),
+                backdrop: options.backdrop.into(),
+                reduce_motion: options.reduce_motion,
+                ..LaunchSettings::default()
+            },
+            accessibility,
+        ),
+    }
+}
+
+enum SettingsMsg {
+    Command(WorkbenchCommand),
+    #[cfg(windows)]
+    Accessibility(SystemAccessibility),
+}
+
+enum AppHotkeyRegistrar {
+    #[cfg(windows)]
+    Win32(windows::HotkeyThreadRegistrar),
+    Fallback(FallbackHotkeyRegistrar),
+}
+
+impl HotkeyRegistrar for AppHotkeyRegistrar {
+    fn register(
+        &mut self,
+        binding: crate::settings::HotkeyBinding,
+    ) -> Result<crate::settings::HotkeyHandle, crate::settings::HotkeyRegError> {
+        match self {
+            #[cfg(windows)]
+            Self::Win32(inner) => inner.register(binding),
+            Self::Fallback(inner) => inner.register(binding),
+        }
+    }
+
+    fn unregister(
+        &mut self,
+        handle: crate::settings::HotkeyHandle,
+    ) -> Result<(), crate::settings::HotkeyRegError> {
+        match self {
+            #[cfg(windows)]
+            Self::Win32(inner) => inner.unregister(handle),
+            Self::Fallback(inner) => inner.unregister(handle),
+        }
+    }
+}
+
+struct PlatformRegistrar {
+    registrar: AppHotkeyRegistrar,
+    initial_slot: Option<(
+        crate::settings::HotkeyBinding,
+        crate::settings::HotkeyHandle,
+    )>,
 }
 
 #[cfg(windows)]
@@ -135,14 +221,53 @@ fn create_platform_host() -> Arc<dyn WindowHost> {
 }
 
 #[cfg(windows)]
-fn start_platform_listeners(commander: HostCommander) {
-    match windows::HotkeyListener::spawn(commander) {
-        Ok(listener) => {
-            // Keep the dedicated hotkey thread alive for the process lifetime.
+fn start_platform_listeners(
+    commander: HostCommander,
+    host: Arc<dyn WindowHost>,
+    initial_hotkey: crate::settings::HotkeyBinding,
+    settings_tx: SyncSender<SettingsMsg>,
+) -> PlatformRegistrar {
+    let tray_commander = commander.clone();
+    let tray_settings_tx = settings_tx.clone();
+    let tray_host = Arc::clone(&host);
+    match crate::resident::WindowsTray::spawn_with_system_events(
+        move |cmd| match cmd {
+            crate::resident::TrayCommand::Settings => {
+                let _ = tray_commander.try_send(HostCommand::OpenWorkbench);
+            }
+            other => {
+                if let Some(host_cmd) = other.to_host_command(Instant::now()) {
+                    let _ = tray_commander.try_send(host_cmd);
+                }
+            }
+        },
+        move || {
+            let a11y = tray_host.system_accessibility();
+            let _ = tray_settings_tx.try_send(SettingsMsg::Accessibility(a11y));
+        },
+    ) {
+        Ok(tray) => {
+            let _ = TRAY_HOST.set(tray);
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not start system tray host");
+        }
+    }
+
+    match windows::HotkeyListener::spawn_with_binding(commander, initial_hotkey) {
+        Ok((listener, registrar, initial)) => {
             let _ = HOTKEY_LISTENER.set(listener);
+            PlatformRegistrar {
+                registrar: AppHotkeyRegistrar::Win32(registrar),
+                initial_slot: initial.map(|slot| (slot.binding, slot.handle)),
+            }
         }
         Err(error) => {
             tracing::warn!(%error, "could not start global hotkey listener");
+            PlatformRegistrar {
+                registrar: AppHotkeyRegistrar::Fallback(FallbackHotkeyRegistrar::default()),
+                initial_slot: None,
+            }
         }
     }
 }
@@ -150,8 +275,104 @@ fn start_platform_listeners(commander: HostCommander) {
 #[cfg(windows)]
 static HOTKEY_LISTENER: OnceLock<windows::HotkeyListener> = OnceLock::new();
 
+#[cfg(windows)]
+static TRAY_HOST: OnceLock<crate::resident::WindowsTray> = OnceLock::new();
+
 #[cfg(not(windows))]
-fn start_platform_listeners(_commander: HostCommander) {}
+fn start_platform_listeners(
+    _commander: HostCommander,
+    _host: Arc<dyn WindowHost>,
+    _initial_hotkey: crate::settings::HotkeyBinding,
+    _settings_tx: SyncSender<SettingsMsg>,
+) -> PlatformRegistrar {
+    PlatformRegistrar {
+        registrar: AppHotkeyRegistrar::Fallback(FallbackHotkeyRegistrar::default()),
+        initial_slot: None,
+    }
+}
+
+fn start_settings_pump(
+    mut controller: SettingsController,
+    rx: mpsc::Receiver<SettingsMsg>,
+    platform: PlatformRegistrar,
+    commander: HostCommander,
+    updater: PanelUpdater,
+) {
+    if let Some((binding, handle)) = platform.initial_slot {
+        controller.attach_active_hotkey(binding, handle);
+        let _ = commander.try_send(HostCommand::Workbench(WorkbenchUpdate::SyncSnapshot(
+            controller.snapshot(),
+        )));
+    }
+    let builder = thread::Builder::new().name("vane-settings".to_owned());
+    let spawned = builder.spawn(move || {
+        run_settings_pump(controller, rx, platform.registrar, commander, updater);
+    });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "could not spawn settings pump thread");
+    }
+}
+
+fn run_settings_pump(
+    mut controller: SettingsController,
+    rx: mpsc::Receiver<SettingsMsg>,
+    mut registrar: AppHotkeyRegistrar,
+    commander: HostCommander,
+    updater: PanelUpdater,
+) {
+    let index = IndexClient::service();
+    let local = LocalFiles::new(ApprovedRoots::new(&controller.settings().roots));
+    let router = FileRouter::new(index, local);
+
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            SettingsMsg::Command(cmd) => {
+                let mut effects = controller.apply_command(cmd, &mut registrar);
+                if effects.refresh_index {
+                    let coverage = router.refresh_status();
+                    let status = controller.update_coverage(&coverage);
+                    effects.snapshot.index_status = status;
+                    let _ =
+                        updater.try_send(PanelUpdate::Status(coverage_to_panel_status(&coverage)));
+                }
+                if effects.appearance_changed {
+                    let _ = commander
+                        .try_send(HostCommand::AppearanceChanged(effects.snapshot.appearance));
+                }
+                let _ = commander.try_send(HostCommand::Workbench(WorkbenchUpdate::SyncSnapshot(
+                    effects.snapshot,
+                )));
+            }
+            #[cfg(windows)]
+            SettingsMsg::Accessibility(a11y) => {
+                let _ = controller.update_accessibility(a11y);
+                let _ = commander.try_send(HostCommand::AccessibilityChanged(a11y));
+            }
+        }
+    }
+}
+
+fn coverage_to_panel_status(coverage: &crate::local::CoverageStatus) -> PanelStatus {
+    match *coverage {
+        crate::local::CoverageStatus::Online {
+            files,
+            building: Some(percent),
+            ..
+        } => {
+            let _ = files;
+            PanelStatus::IndexBuilding { percent }
+        }
+        crate::local::CoverageStatus::Online {
+            files,
+            building: None,
+            ..
+        } => PanelStatus::IndexReady { files },
+        crate::local::CoverageStatus::BusyTemporary
+        | crate::local::CoverageStatus::LocalFallbackOffline { .. }
+        | crate::local::CoverageStatus::LocalFallbackAccountUnavailable { .. }
+        | crate::local::CoverageStatus::LocalFallbackDegraded { .. } => PanelStatus::Offline,
+    }
+}
 
 /// Non-Windows development fallback host (starts visible, probes optional env a11y flags).
 #[cfg(not(windows))]

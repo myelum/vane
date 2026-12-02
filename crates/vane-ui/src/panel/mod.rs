@@ -67,6 +67,9 @@ pub type ActionCallback = Arc<dyn Fn(&ActionRequest) + Send + Sync>;
 /// Callback invoked whenever selection changes or the panel hides and needs preview work updated.
 pub type PreviewRequestCallback = Arc<dyn Fn(PreviewRequest) + Send + Sync>;
 
+/// Callback invoked when the user clicks Settings or presses `Ctrl+,` in the search panel.
+pub type OpenSettingsCallback = Arc<dyn Fn() + Send + Sync>;
+
 /// Connection/index status displayed in the header status pill.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum PanelStatus {
@@ -106,6 +109,8 @@ pub struct PanelConfig {
     pub on_action: Option<ActionCallback>,
     /// Optional sink triggered when selection changes or the panel hides for async preview loads.
     pub on_preview_request: Option<PreviewRequestCallback>,
+    /// Optional sink triggered when the user opens Settings from the search panel.
+    pub on_open_settings: Option<OpenSettingsCallback>,
 }
 
 /// Typed events emitted by [`Panel`] for host window integration.
@@ -142,6 +147,8 @@ pub enum PanelEvent {
     },
     /// User dispatched a typed action via Enter, direct shortcut, or the action drawer.
     Action(ActionRequest),
+    /// User requested opening the Vane Settings Workbench (`Ctrl+,` or header gear button).
+    OpenSettings,
     /// User pressed Escape on an already empty All-scope panel.
     Dismiss,
 }
@@ -173,6 +180,7 @@ pub struct Panel {
     on_activate: Option<ActivateItemCallback>,
     on_action: Option<ActionCallback>,
     on_preview_request: Option<PreviewRequestCallback>,
+    on_open_settings: Option<OpenSettingsCallback>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -219,6 +227,7 @@ impl Panel {
             on_activate: config.on_activate,
             on_action: config.on_action,
             on_preview_request: config.on_preview_request,
+            on_open_settings: config.on_open_settings,
             _subscriptions: subscriptions,
         };
         panel.apply_appearance(window, cx);
@@ -312,6 +321,14 @@ impl Panel {
     ) {
         self.appearance = self.appearance.with_accessibility(accessibility);
         self.apply_appearance(window, cx);
+    }
+
+    /// Emit a request to open Vane's Settings Workbench.
+    pub fn open_settings(&self, cx: &mut Context<Self>) {
+        if let Some(sink) = &self.on_open_settings {
+            sink();
+        }
+        cx.emit(PanelEvent::OpenSettings);
     }
 
     /// Cycle between System, Light, and Dark themes.

@@ -69,6 +69,7 @@ fn open_panel(
         })),
         on_action: None,
         on_preview_request: None,
+        on_open_settings: None,
     };
 
     let seen_events = Rc::clone(&events);

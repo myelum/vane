@@ -25,6 +25,9 @@ use crate::panel::{
     PanelStatus, PreviewReply, PreviewRequestCallback, QueryCallback,
 };
 use crate::theme::{Appearance, SystemAccessibility, metrics, prepare_theme};
+use crate::workbench::{
+    WorkbenchCommandCallback, WorkbenchSnapshot, WorkbenchUpdate, WorkbenchWindowSlot,
+};
 
 /// Standard Windows baseline DPI (100% display scale).
 pub const BASE_DPI: u32 = 96;
@@ -223,7 +226,7 @@ pub trait WindowHost: Send + Sync + 'static {
 }
 
 /// Non-blocking host command delivered to the resident UI controller.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostCommand {
     /// Toggle launcher visibility from a global shortcut press, stamped at OS receipt time.
     ToggleSummon {
@@ -237,6 +240,12 @@ pub enum HostCommand {
     },
     /// Hide the launcher window.
     Dismiss,
+    /// Open or bring Vane's Settings Workbench window to the foreground.
+    OpenWorkbench,
+    /// Apply updated theme, backdrop, or reduced-motion preferences live.
+    AppearanceChanged(Appearance),
+    /// Push a live settings, hotkey rebind, or index status update to the Workbench window.
+    Workbench(WorkbenchUpdate),
     /// Report resolved global shortcut registration state (surfaces conflict fallback notices).
     HotkeyStatus(HotkeyRegistration),
     /// Refresh OS accessibility flags probed off the summon path.
@@ -310,6 +319,10 @@ pub struct ResidentConfig {
     pub on_action: Option<ActionCallback>,
     /// Optional callback invoked when selection changes or the panel hides for async preview loads.
     pub on_preview_request: Option<PreviewRequestCallback>,
+    /// Initial state snapshot used when opening the Settings Workbench window.
+    pub workbench_initial: Option<WorkbenchSnapshot>,
+    /// Optional callback forwarding Settings Workbench commands to `vane-app`.
+    pub on_workbench_command: Option<WorkbenchCommandCallback>,
     /// Optional hook run after the hidden window is created to attach OS hotkeys/workers.
     pub on_ready: Option<ReadyCallback>,
 }
@@ -419,6 +432,16 @@ impl SummonController {
                 panel.update(cx, |panel, cx| panel.on_hide(cx));
                 self.dismiss_immediate();
             }
+            HostCommand::OpenWorkbench => {
+                panel.update(cx, |panel, cx| panel.on_hide(cx));
+                self.dismiss_immediate();
+            }
+            HostCommand::AppearanceChanged(appearance) => {
+                panel.update(cx, |panel, cx| {
+                    panel.set_appearance(appearance, window, cx);
+                });
+            }
+            HostCommand::Workbench(_) => {}
             HostCommand::HotkeyStatus(registration) => {
                 self.hotkey_status = Some(registration);
                 if let Some(notice) = hotkey_notice(&registration) {
@@ -541,6 +564,13 @@ fn boot_resident(config: ResidentConfig, cx: &mut App) {
 
     let starts_hidden = config.host.starts_hidden();
     let options = resident_window_options(config.appearance, starts_hidden, cx);
+    let workbench_slot = Rc::new(RefCell::new(WorkbenchWindowSlot::new(
+        config.workbench_initial.unwrap_or(WorkbenchSnapshot {
+            appearance: config.appearance,
+            ..WorkbenchSnapshot::default()
+        }),
+        config.on_workbench_command,
+    )));
     let panel_config = PanelConfig {
         appearance: config.appearance,
         status: config.status,
@@ -549,6 +579,7 @@ fn boot_resident(config: ResidentConfig, cx: &mut App) {
         on_activate: config.on_activate,
         on_action: config.on_action,
         on_preview_request: config.on_preview_request,
+        on_open_settings: None,
     };
 
     let opened = gpui_kit::open_window(options, cx, |window, cx| {
@@ -568,13 +599,21 @@ fn boot_resident(config: ResidentConfig, cx: &mut App) {
         }
     };
 
-    wire_resident_channels(window, panel, config.host, config.on_ready, cx);
+    wire_resident_channels(
+        window,
+        panel,
+        config.host,
+        workbench_slot,
+        config.on_ready,
+        cx,
+    );
 }
 
 fn wire_resident_channels(
     window: AnyWindowHandle,
     panel: Entity<Panel>,
     host: Arc<dyn WindowHost>,
+    workbench: Rc<RefCell<WorkbenchWindowSlot>>,
     on_ready: Option<ReadyCallback>,
     cx: &mut App,
 ) {
@@ -592,16 +631,20 @@ fn wire_resident_channels(
         Arc::clone(&host),
     )));
     let dismiss_controller = Rc::clone(&controller);
-    cx.subscribe(&panel, move |_, event: &PanelEvent, cx| {
-        if matches!(event, PanelEvent::Dismiss) {
+    let open_workbench = Rc::clone(&workbench);
+    cx.subscribe(&panel, move |_, event: &PanelEvent, cx| match event {
+        PanelEvent::Dismiss => dismiss_controller.borrow_mut().schedule_dismiss(cx),
+        PanelEvent::OpenSettings => {
             dismiss_controller.borrow_mut().schedule_dismiss(cx);
+            open_workbench.borrow_mut().open_or_focus(cx);
         }
+        _ => {}
     })
     .detach();
 
     let (cmd_tx, cmd_rx) = async_channel::bounded(COMMAND_CHANNEL_CAPACITY);
     let (upd_tx, upd_rx) = async_channel::bounded(UPDATE_CHANNEL_CAPACITY);
-    spawn_command_loop(window, panel.clone(), controller, cmd_rx, cx);
+    spawn_command_loop(window, panel.clone(), controller, workbench, cmd_rx, cx);
     spawn_update_loop(window, panel, upd_rx, cx);
 
     if let Some(ready) = on_ready {
@@ -617,15 +660,14 @@ fn spawn_command_loop(
     window: AnyWindowHandle,
     panel: Entity<Panel>,
     controller: Rc<RefCell<SummonController>>,
+    workbench: Rc<RefCell<WorkbenchWindowSlot>>,
     rx: Receiver<HostCommand>,
     cx: &mut App,
 ) {
     cx.spawn(async move |cx: &mut AsyncApp| {
         while let Ok(command) = rx.recv().await {
             let res = window.update(cx, |_, window, cx| {
-                controller
-                    .borrow_mut()
-                    .handle_command(command, window, &panel, cx);
+                dispatch_host_command(command, window, &panel, &controller, &workbench, cx);
             });
             if res.is_err() {
                 break;
@@ -633,6 +675,52 @@ fn spawn_command_loop(
         }
     })
     .detach();
+}
+
+fn dispatch_host_command(
+    command: HostCommand,
+    window: &mut Window,
+    panel: &Entity<Panel>,
+    controller: &Rc<RefCell<SummonController>>,
+    workbench: &Rc<RefCell<WorkbenchWindowSlot>>,
+    cx: &mut App,
+) {
+    match command {
+        HostCommand::OpenWorkbench => {
+            controller
+                .borrow_mut()
+                .handle_command(HostCommand::OpenWorkbench, window, panel, cx);
+            workbench.borrow_mut().open_or_focus(cx);
+        }
+        HostCommand::AppearanceChanged(appearance) => {
+            controller.borrow_mut().handle_command(
+                HostCommand::AppearanceChanged(appearance),
+                window,
+                panel,
+                cx,
+            );
+            workbench.borrow_mut().update_appearance(appearance, cx);
+        }
+        HostCommand::AccessibilityChanged(accessibility) => {
+            controller.borrow_mut().handle_command(
+                HostCommand::AccessibilityChanged(accessibility),
+                window,
+                panel,
+                cx,
+            );
+            workbench
+                .borrow_mut()
+                .update_accessibility(accessibility, cx);
+        }
+        HostCommand::Workbench(update) => {
+            workbench.borrow_mut().apply_update(update, cx);
+        }
+        other => {
+            controller
+                .borrow_mut()
+                .handle_command(other, window, panel, cx);
+        }
+    }
 }
 
 fn spawn_update_loop(

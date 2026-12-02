@@ -3,8 +3,14 @@
 //! Preserves corrupt settings files untouched on load, saves updates crash-atomically
 //! via same-folder flush+replace, and registers new hotkeys before retiring old ones.
 
+pub mod controller;
 pub mod rebind;
 pub mod store;
+
+pub use controller::{
+    FallbackHotkeyRegistrar, SettingsController, SettingsEffects, coverage_to_workbench_status,
+    toggles_to_workbench,
+};
 
 pub use rebind::{
     HotkeyBinding, HotkeyHandle, HotkeyKey, HotkeyModifiers, HotkeyParseError, HotkeyRebinder,

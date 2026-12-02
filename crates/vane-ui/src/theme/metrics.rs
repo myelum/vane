@@ -6,6 +6,14 @@ use gpui_kit::{Pixels, px};
 pub const WIDTH: Pixels = px(760.0);
 /// Default launcher panel height.
 pub const HEIGHT: Pixels = px(520.0);
+/// Default Settings Workbench window width.
+pub const WORKBENCH_WIDTH: Pixels = px(780.0);
+/// Default Settings Workbench window height.
+pub const WORKBENCH_HEIGHT: Pixels = px(600.0);
+/// Width of the desktop Workbench navigation rail.
+pub const WORKBENCH_RAIL_WIDTH: Pixels = px(180.0);
+/// Threshold below which the Workbench switches from left rail to compact top tabs.
+pub const WORKBENCH_NARROW_THRESHOLD: Pixels = px(560.0);
 /// Threshold below which the panel switches to compact narrow layout.
 pub const NARROW_THRESHOLD: Pixels = px(480.0);
 /// Threshold below which Precision Split collapses the preview pane behind a toggle.

@@ -31,6 +31,8 @@ pub struct Palette {
     pub well: Hsla,
     /// Subtle interior divider border.
     pub hairline: Hsla,
+    /// High-contrast interactive control border meeting WCAG 3.0:1 non-text contrast.
+    pub control_border: Hsla,
     /// Outer window frame border.
     pub edge: Hsla,
     /// Subtle 1 px top highlight catch along the panel rim.
@@ -55,6 +57,10 @@ pub struct Palette {
     pub success: Hsla,
     /// Degraded/offline status indicator color.
     pub warning: Hsla,
+    /// Error status text and indicator color meeting WCAG AA contrast.
+    pub danger: Hsla,
+    /// Soft tinted error banner background wash.
+    pub danger_wash: Hsla,
     /// Ambient drop shadow color.
     pub shadow: Hsla,
 }
@@ -92,6 +98,7 @@ impl Palette {
     fn light() -> Self {
         let text = neutral(0.22, 0.014);
         let amber = oklch(0.47, 0.112, AMBER_HUE);
+        let danger = oklch(0.46, 0.175, 25.0);
         Self {
             clear: transparent_white(),
             panel: neutral(0.985, 0.006),
@@ -100,6 +107,7 @@ impl Palette {
             raised: neutral(0.998, 0.0),
             well: neutral(0.945, 0.012),
             hairline: neutral(0.89, 0.014),
+            control_border: neutral(0.55, 0.018),
             edge: neutral(0.80, 0.016),
             specular: white(0.90),
             hover: with_alpha(text, 0.045),
@@ -112,6 +120,8 @@ impl Palette {
             on_amber: oklch(0.99, 0.012, AMBER_HUE),
             success: oklch(0.48, 0.108, 160.0),
             warning: oklch(0.496, 0.102, 80.0),
+            danger,
+            danger_wash: with_alpha(danger, 0.10),
             shadow: black(0.20),
         }
     }
@@ -119,6 +129,7 @@ impl Palette {
     fn dark() -> Self {
         let text = neutral(0.938, 0.014);
         let amber = oklch(0.80, 0.135, AMBER_HUE);
+        let danger = oklch(0.77, 0.145, 25.0);
         Self {
             clear: transparent_black(),
             panel: neutral(0.222, 0.014),
@@ -127,6 +138,7 @@ impl Palette {
             raised: neutral(0.27, 0.015),
             well: neutral(0.185, 0.013),
             hairline: neutral(0.33, 0.014),
+            control_border: neutral(0.70, 0.018),
             edge: neutral(0.42, 0.016),
             specular: white(0.08),
             hover: with_alpha(text, 0.05),
@@ -139,6 +151,8 @@ impl Palette {
             on_amber: oklch(0.22, 0.035, AMBER_HUE),
             success: oklch(0.85, 0.13, 160.0),
             warning: oklch(0.82, 0.13, 80.0),
+            danger,
+            danger_wash: with_alpha(danger, 0.14),
             shadow: black(0.45),
         }
     }

@@ -58,6 +58,7 @@ impl Panel {
             .child(div().flex_1().min_w_0().child(field))
             .children(clear)
             .children(status)
+            .child(render_settings_button(&palette, cx))
             .test_support()
     }
 
@@ -342,6 +343,31 @@ fn render_scope_badge(
         .child(
             Icon::new(IconName::Close)
                 .size(px(11.0))
+                .text_color(palette.muted),
+        )
+        .test_support()
+}
+
+fn render_settings_button(palette: &Palette, cx: &mut Context<Panel>) -> impl IntoElement + use<> {
+    let hover = palette.hover;
+    div()
+        .id("open-settings")
+        .role(Role::Button)
+        .aria_label(SharedString::from(l10n::text("panel-open-settings")))
+        .flex_none()
+        .size(px(24.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(metrics::RADIUS_SM)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.open_settings(cx);
+        }))
+        .child(
+            Icon::new(IconName::Settings)
+                .size(px(14.0))
                 .text_color(palette.muted),
         )
         .test_support()

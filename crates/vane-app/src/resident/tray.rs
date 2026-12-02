@@ -196,8 +196,9 @@ mod windows_impl {
         IDI_APPLICATION, LoadIconW, MF_STRING, MSG, PostMessageW, PostQuitMessage,
         RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW,
         TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP,
-        WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY,
-        WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+        WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DWMCOMPOSITIONCHANGED, WM_LBUTTONDBLCLK,
+        WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_THEMECHANGED,
+        WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
     };
 
     use super::{DEFAULT_TRAY_TOOLTIP, TrayBackend, TrayCommand, TrayController, TrayError};
@@ -221,10 +222,25 @@ mod windows_impl {
         where
             F: FnMut(TrayCommand) + Send + 'static,
         {
+            Self::spawn_with_system_events(on_command, || {})
+        }
+
+        /// Spawn the Windows tray thread and also notify `on_system_change` on live OS
+        /// accessibility, theme, or DWM composition broadcasts (`WM_SETTINGCHANGE`, etc.).
+        pub fn spawn_with_system_events<F, S>(
+            on_command: F,
+            on_system_change: S,
+        ) -> Result<Self, TrayError>
+        where
+            F: FnMut(TrayCommand) + Send + 'static,
+            S: FnMut() + Send + 'static,
+        {
             let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<usize, TrayError>>(1);
             let join = thread::Builder::new()
                 .name("vane-tray".to_owned())
-                .spawn(move || run_tray_thread(Box::new(on_command), ready_tx))
+                .spawn(move || {
+                    run_tray_thread(Box::new(on_command), Box::new(on_system_change), ready_tx);
+                })
                 .map_err(|err| TrayError::WindowInitFailed(err.to_string()))?;
 
             match ready_rx.recv() {
@@ -293,10 +309,12 @@ mod windows_impl {
     struct TrayWindowState {
         taskbar_created_msg: u32,
         controller: Option<TrayController<Win32TrayBackend>>,
+        on_system_change: Box<dyn FnMut() + Send>,
     }
 
     fn run_tray_thread(
         on_command: Box<dyn FnMut(TrayCommand) + Send>,
+        on_system_change: Box<dyn FnMut() + Send>,
         ready_tx: mpsc::SyncSender<Result<usize, TrayError>>,
     ) {
         let taskbar_msg_name = wide("TaskbarCreated");
@@ -330,6 +348,7 @@ mod windows_impl {
         let state = Box::new(TrayWindowState {
             taskbar_created_msg,
             controller: Some(controller),
+            on_system_change,
         });
         let state_ptr = Box::into_raw(state);
         // SAFETY: `hwnd` is owned by this thread; `WM_NCDESTROY` frees `state_ptr` exactly once.
@@ -450,6 +469,13 @@ mod windows_impl {
         if msg == WM_TRAY_ICON {
             handle_tray_icon_event(hwnd, lparam, state);
             return true;
+        }
+        if matches!(
+            msg,
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED
+        ) {
+            (state.on_system_change)();
+            return false;
         }
         false
     }

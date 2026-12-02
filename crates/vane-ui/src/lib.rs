@@ -6,6 +6,7 @@ pub mod l10n;
 pub mod panel;
 pub mod summon;
 pub mod theme;
+pub mod workbench;
 
 use gpui_kit::AssetSource;
 use gpui_kit::assets::Assets;
@@ -62,6 +63,14 @@ mod tests {
             IconName::FileText,
             IconName::Play,
             IconName::Ellipsis,
+            IconName::Settings,
+            IconName::Palette,
+            IconName::LayoutDashboard,
+            IconName::TriangleAlert,
+            IconName::CircleAlert,
+            IconName::CircleCheck,
+            IconName::Info,
+            IconName::RotateCw,
             action_icon(ActionId::Open),
             action_icon(ActionId::Launch),
             action_icon(ActionId::SwitchWindow),
