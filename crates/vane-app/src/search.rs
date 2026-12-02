@@ -132,12 +132,41 @@ impl<T> LatestSlot<T> {
 }
 
 struct QueueInner {
-    items: VecDeque<SearchBatch>,
+    patches: VecDeque<SearchBatch>,
+    pending_answer: Option<SearchBatch>,
+    pending_provider_done: Option<Revision>,
     highest_revision: Revision,
     closed: bool,
 }
 
+impl QueueInner {
+    fn reset_for_revision(&mut self, revision: Revision) {
+        self.highest_revision = revision;
+        self.patches.clear();
+        self.pending_answer = None;
+        self.pending_provider_done = None;
+    }
+
+    fn pop_next(&mut self) -> Option<SearchBatch> {
+        if let Some(batch) = self.patches.pop_front() {
+            return Some(batch);
+        }
+        if let Some(answer) = self.pending_answer.take() {
+            return Some(answer);
+        }
+        self.pending_provider_done
+            .take()
+            .map(|revision| SearchBatch {
+                revision,
+                update: SearchUpdate::ProviderDone,
+            })
+    }
+}
+
 /// Bounded latest-revision inbox that drops stale revisions and never blocks senders.
+///
+/// Patch bursts evict the oldest unread patch once full, while calculator answers and
+/// provider-completion markers occupy dedicated O(1) slots so overflow never stalls settling.
 struct BatchQueue {
     inner: Mutex<QueueInner>,
     ready: Condvar,
@@ -148,7 +177,9 @@ impl BatchQueue {
     fn new(capacity: usize) -> Self {
         Self {
             inner: Mutex::new(QueueInner {
-                items: VecDeque::with_capacity(capacity.min(DEFAULT_QUEUE_CAPACITY)),
+                patches: VecDeque::with_capacity(capacity.min(DEFAULT_QUEUE_CAPACITY)),
+                pending_answer: None,
+                pending_provider_done: None,
                 highest_revision: Revision(0),
                 closed: false,
             }),
@@ -160,8 +191,7 @@ impl BatchQueue {
     fn advance_revision(&self, revision: Revision) {
         let mut guard = lock_unpoisoned(&self.inner);
         if revision > guard.highest_revision {
-            guard.highest_revision = revision;
-            guard.items.retain(|batch| batch.revision >= revision);
+            guard.reset_for_revision(revision);
         }
     }
 
@@ -171,28 +201,48 @@ impl BatchQueue {
             return;
         }
         if batch.revision > guard.highest_revision {
-            guard.highest_revision = batch.revision;
-            guard
-                .items
-                .retain(|queued| queued.revision >= batch.revision);
+            guard.reset_for_revision(batch.revision);
         }
-        if guard.items.len() >= self.capacity {
-            let _ = guard.items.pop_front();
+        match batch.update {
+            SearchUpdate::Patch(_) => {
+                if guard.patches.len() >= self.capacity {
+                    let _ = guard.patches.pop_front();
+                }
+                guard.patches.push_back(batch);
+            }
+            SearchUpdate::Answer(_) => {
+                guard.pending_answer = Some(batch);
+            }
+            SearchUpdate::ProviderDone => {
+                guard.pending_provider_done = Some(batch.revision);
+            }
         }
-        guard.items.push_back(batch);
         self.ready.notify_one();
     }
 
     fn try_drain(&self) -> Vec<SearchBatch> {
         let mut guard = lock_unpoisoned(&self.inner);
-        guard.items.drain(..).collect()
+        let extra = usize::from(guard.pending_answer.is_some())
+            + usize::from(guard.pending_provider_done.is_some());
+        let mut drained = Vec::with_capacity(guard.patches.len() + extra);
+        drained.extend(guard.patches.drain(..));
+        if let Some(answer) = guard.pending_answer.take() {
+            drained.push(answer);
+        }
+        if let Some(revision) = guard.pending_provider_done.take() {
+            drained.push(SearchBatch {
+                revision,
+                update: SearchUpdate::ProviderDone,
+            });
+        }
+        drained
     }
 
     fn recv_timeout(&self, timeout: Duration) -> Option<SearchBatch> {
         let deadline = Instant::now() + timeout;
         let mut guard = lock_unpoisoned(&self.inner);
         loop {
-            if let Some(batch) = guard.items.pop_front() {
+            if let Some(batch) = guard.pop_next() {
                 return Some(batch);
             }
             if guard.closed {
@@ -934,5 +984,80 @@ mod rank_and_calc {
         assert!(coordinator.poll());
         assert_eq!(coordinator.found().files.len(), 1);
         assert_eq!(coordinator.found().files[0].title, "burst-7.txt");
+    }
+
+    fn burst_item(prefix: &str, idx: usize) -> Item {
+        let name = format!("{prefix}-{idx}.txt");
+        Item {
+            id: TargetId::new(format!("file:{name}")),
+            kind: Kind::File,
+            title: name.clone(),
+            detail: String::new(),
+            matches: Vec::new(),
+            match_ranges: Vec::new(),
+            badge: String::new(),
+            score: 100,
+            target: Target::Path(PathBuf::from(name)),
+        }
+    }
+
+    struct BurstProvider {
+        count: usize,
+        emitted_all: Arc<std::sync::Mutex<Option<mpsc::Sender<()>>>>,
+    }
+
+    impl SearchProvider for BurstProvider {
+        fn search(&self, _intent: &Intent, cancel: &AtomicBool, emit: &mut dyn FnMut(SearchPatch)) {
+            let mut idx = 0;
+            while idx < self.count && !cancel.load(Ordering::Acquire) {
+                emit(SearchPatch::Files(vec![burst_item("flood", idx)]));
+                idx += 1;
+            }
+            if let Ok(mut slot) = self.emitted_all.lock()
+                && let Some(tx) = slot.take()
+            {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    #[test]
+    fn overflow_burst_preserves_provider_done_and_calc_answer() {
+        let (done_tx, done_rx) = mpsc::channel();
+        let provider = Arc::new(BurstProvider {
+            count: 16,
+            emitted_all: Arc::new(std::sync::Mutex::new(Some(done_tx))),
+        });
+        let mut coordinator =
+            SearchCoordinator::with_queue_capacity(provider, 1).expect("coordinator spawns");
+
+        coordinator.submit("1920 * 1080 / 16", Scope::All);
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("burst provider emitted all patches");
+        let rev = coordinator.data_revision();
+        let sender = coordinator.batch_sender();
+
+        // Push extra patches after the worker finishes and before polling to ensure
+        // neither ProviderDone nor Answer can be evicted by a patch burst.
+        for idx in 0..6usize {
+            sender.send(SearchBatch {
+                revision: rev,
+                update: SearchUpdate::Patch(SearchPatch::Files(vec![burst_item("extra", idx)])),
+            });
+        }
+
+        assert!(
+            coordinator.wait_settled(Duration::from_secs(2)),
+            "completion signals must survive bounded patch eviction"
+        );
+        let answer = coordinator
+            .results()
+            .answer
+            .as_ref()
+            .expect("calc answer must survive patch burst");
+        assert_eq!(answer.copy, "129600");
+        assert_eq!(coordinator.found().files.len(), 1);
+        assert_eq!(coordinator.found().files[0].title, "extra-5.txt");
     }
 }
