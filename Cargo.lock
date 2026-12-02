@@ -7589,6 +7589,7 @@ dependencies = [
  "tracing",
  "vane-core",
  "vane-ui",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
 ]
 
