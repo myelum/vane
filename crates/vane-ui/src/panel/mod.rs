@@ -26,6 +26,9 @@ use vane_core::rank::{Found, Results, Target};
 
 pub use keys::{KEY_CONTEXT, init};
 
+#[cfg(test)]
+pub(crate) use list::command_icon;
+
 use list::ListEntry;
 use state::placeholder_for_scope;
 

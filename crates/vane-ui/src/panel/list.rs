@@ -437,7 +437,7 @@ fn leading_initial(title: &str) -> String {
 }
 
 /// Map built-in commands exclusively to icons bundled in `gpui-kit-assets` (`default-icons.txt`).
-pub(super) fn command_icon(target: &Target) -> IconName {
+pub(crate) fn command_icon(target: &Target) -> IconName {
     match target {
         Target::Command(Command::LockScreen) => IconName::Ban,
         Target::Command(Command::SystemSettings) => IconName::Settings2,

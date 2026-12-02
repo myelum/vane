@@ -29,7 +29,13 @@ pub fn bundled_icon_count() -> gpui_kit::Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bundled_icon_count, ui_version_banner};
+    use gpui_kit::AssetSource;
+    use gpui_kit::assets::IconName;
+    use vane_core::query::Command;
+    use vane_core::rank::Target;
+
+    use super::{bundled_icon_count, default_assets, ui_version_banner};
+    use crate::panel::command_icon;
 
     #[test]
     fn ui_banner_matches_core_version_line() {
@@ -43,5 +49,31 @@ mod tests {
             count > 0,
             "gpui-kit-assets should expose its default component icons"
         );
+
+        let assets = default_assets();
+        let used_icons = [
+            IconName::Search,
+            IconName::Close,
+            IconName::File,
+            IconName::Folder,
+            IconName::Frame,
+            IconName::FileText,
+            IconName::Play,
+            command_icon(&Target::Command(Command::LockScreen)),
+            command_icon(&Target::Command(Command::SystemSettings)),
+            command_icon(&Target::Command(Command::CycleTheme)),
+            command_icon(&Target::Command(Command::ToggleGlass)),
+            command_icon(&Target::Command(Command::ToggleMotion)),
+            command_icon(&Target::Command(Command::ReconnectIndex)),
+            command_icon(&Target::Command(Command::RescanFiles)),
+            command_icon(&Target::Command(Command::Quit)),
+        ];
+        for icon in used_icons {
+            let path = icon.path();
+            let loaded = assets
+                .load(path.as_ref())
+                .expect("asset load should not error");
+            assert!(loaded.is_some(), "missing bundled icon asset: {path}");
+        }
     }
 }

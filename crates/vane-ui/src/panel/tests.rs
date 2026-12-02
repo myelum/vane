@@ -5,12 +5,11 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
-    AnyWindowHandle, App, AssetSource, Bounds, ElementId, Entity, Pixels, Point, TestAppContext,
-    Window, WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, App, Bounds, ElementId, Entity, Pixels, Point, TestAppContext, Window,
+    WindowBounds, WindowOptions, px, size,
 };
 use vane_core::instant::evaluate_live;
 use vane_core::query::{Command, Revision, Scope, TargetId, WindowId};
@@ -18,9 +17,8 @@ use vane_core::rank::{
     Candidate, Kind, Launch, MatchRange, SOURCE_CAP, Section, Target, rank_candidates,
 };
 
-use super::list::{command_icon, safe_byte_ranges};
+use super::list::safe_byte_ranges;
 use super::{Panel, PanelConfig, PanelEvent, PanelStatus, init};
-use crate::default_assets;
 use crate::l10n;
 use crate::theme::{Appearance, Mode, ThemeChoice, VaneTheme, metrics, prepare_theme};
 
@@ -591,7 +589,7 @@ fn panel_instant_answer_enter_copies_current_and_refuses_superseded(cx: &mut Tes
 }
 
 #[gpui_kit::test]
-fn panel_escape_ladder_and_bundled_icon_assets(cx: &mut TestAppContext) {
+fn panel_escape_ladder(cx: &mut TestAppContext) {
     let app = open_panel(cx, ThemeChoice::Light, metrics::WIDTH, metrics::HEIGHT);
     app.type_text("notes", cx);
     app.click("scope-files", cx);
@@ -609,32 +607,6 @@ fn panel_escape_ladder_and_bundled_icon_assets(cx: &mut TestAppContext) {
     // Second Escape on empty All scope emits Dismiss.
     app.press("escape", cx);
     assert!(app.events().contains(&PanelEvent::Dismiss));
-
-    // Verify every IconName used in the panel exists in bundled gpui-kit-assets.
-    let assets = default_assets();
-    let used_icons = [
-        IconName::Search,
-        IconName::Close,
-        IconName::File,
-        IconName::Folder,
-        IconName::Frame,
-        IconName::FileText,
-        command_icon(&Target::Command(Command::LockScreen)),
-        command_icon(&Target::Command(Command::SystemSettings)),
-        command_icon(&Target::Command(Command::CycleTheme)),
-        command_icon(&Target::Command(Command::ToggleGlass)),
-        command_icon(&Target::Command(Command::ToggleMotion)),
-        command_icon(&Target::Command(Command::ReconnectIndex)),
-        command_icon(&Target::Command(Command::RescanFiles)),
-        command_icon(&Target::Command(Command::Quit)),
-    ];
-    for icon in used_icons {
-        let path = icon.path();
-        let loaded = assets
-            .load(path.as_ref())
-            .expect("asset load should not error");
-        assert!(loaded.is_some(), "missing bundled icon asset: {path}");
-    }
 
     // Verify highlight range validation never panics on bad or non-boundary inputs.
     let unicode = "Café 東京";
