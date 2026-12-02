@@ -1,0 +1,3 @@
+Golden wire fixtures for the read-only index named-pipe protocol.
+Navo reference commit: 5636658f
+Format: 4-byte little-endian length prefix followed by postcard payload.

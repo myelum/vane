@@ -1,3 +1,6 @@
-//! Application services and background coordinators for Vane.
+//! Application runtime services and background coordinators for Vane.
+//!
+//! Owns platform integrations and background I/O clients outside the GPUI-free core.
 
+pub mod index;
 pub mod search;
