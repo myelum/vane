@@ -1,0 +1,297 @@
+name: linux-quick
+
+# Linux CI pipeline: workspace detection, static checks + clippy, and build-once nextest archive
+# with parallel test shards (or inline targeted crates on non-main branches).
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: "Space-separated crates to check on feature/ci branches (empty = full workspace; forbidden on main)"
+        required: false
+        type: string
+        default: ""
+      shards:
+        description: "Parallel Linux test shards for full-workspace runs (1..8)"
+        required: false
+        type: number
+        default: 4
+
+permissions:
+  contents: read
+
+concurrency:
+  # The event is part of the group, so a manual run never cancels a push check on the same ref.
+  group: linux-quick-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # System libraries required for Linux GPUI desktop builds and tests.
+  APT_BUILD_DEPS: >-
+    libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev
+    libfontconfig-dev libfreetype-dev libvulkan-dev libasound2-dev libzstd-dev
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      has_cargo: ${{ steps.check.outputs.has_cargo }}
+      has_xtask: ${{ steps.check.outputs.has_xtask }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Detect Rust workspace
+        id: check
+        run: |
+          set -euo pipefail
+          if [[ -f Cargo.toml ]]; then
+            echo 'has_cargo=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'has_cargo=false' >> "$GITHUB_OUTPUT"
+            echo 'No Cargo.toml found yet; skipping Cargo jobs.'
+          fi
+          if [[ -f xtask/Cargo.toml ]]; then
+            echo 'has_xtask=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'has_xtask=false' >> "$GITHUB_OUTPUT"
+          fi
+
+  lint-static:
+    needs: detect
+    if: needs.detect.outputs.has_cargo == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      INPUT_PACKAGES: ${{ inputs.packages || '' }}
+    steps:
+      - name: Reject targeted runs on main
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/heads/main && "$INPUT_PACKAGES" =~ [^[:space:]] ]]; then
+            echo '::error::Targeted package runs are forbidden on main; run the full workspace.'
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@fb523f40495206854c36b250850817ae0f83e3d1 # 1.99.0
+        with:
+          components: rustfmt, clippy
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086 # the package list is split on purpose
+          sudo apt-get install -y --no-install-recommends $APT_BUILD_DEPS
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: linux-quick-lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Compute static tool list
+        id: tools
+        run: |
+          set -euo pipefail
+          tools=()
+          if [[ -f taplo.toml ]]; then tools+=("taplo@0.10.0"); fi
+          if [[ -f typos.toml ]]; then tools+=("typos@1.51.1"); fi
+          if [[ -f deny.toml ]]; then tools+=("cargo-deny@0.20.2"); fi
+          if [[ -f Cargo.lock ]]; then tools+=("cargo-audit@0.22.2"); fi
+          IFS=,; echo "list=${tools[*]}" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        if: steps.tools.outputs.list != ''
+        with:
+          tool: ${{ steps.tools.outputs.list }}
+      - name: Run static checks
+        run: |
+          set -euo pipefail
+          cargo fmt --all --check
+          if [[ -f taplo.toml ]]; then taplo check; fi
+          if [[ -f typos.toml ]]; then typos; fi
+          if [[ -f deny.toml ]]; then cargo deny check; fi
+          if [[ -f Cargo.lock ]]; then cargo audit; fi
+          if [[ -f xtask/Cargo.toml ]]; then
+            cargo build --package xtask
+            help_out="$(cargo run --quiet --package xtask -- --help)"
+            if grep -qE '^[[:space:]]+static\b' <<< "$help_out"; then
+              cargo run --package xtask -- static
+            elif grep -qE '^[[:space:]]+check\b' <<< "$help_out"; then
+              cargo run --package xtask -- check
+            else
+              for sub in size l10n colors seams channels paths ratchet; do
+                if grep -qE "^[[:space:]]+${sub}\b" <<< "$help_out"; then
+                  cargo run --package xtask -- "$sub"
+                fi
+              done
+            fi
+          fi
+      - name: Run clippy
+        run: |
+          set -euo pipefail
+          mapfile -t pkgs < <(tr -s '[:space:]' '\n' <<< "$INPUT_PACKAGES" | sed '/^$/d')
+          args=(clippy)
+          for p in "${pkgs[@]}"; do
+            [[ "$p" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "invalid package name: $p" >&2; exit 1; }
+            args+=(-p "$p")
+          done
+          if (( ${#pkgs[@]} == 0 )); then args+=(--workspace); fi
+          args+=(--all-targets -- -D warnings)
+          cargo "${args[@]}"
+
+  build:
+    needs: detect
+    if: needs.detect.outputs.has_cargo == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      shard_count: ${{ steps.plan.outputs.shard_count }}
+      run_shards: ${{ steps.plan.outputs.run_shards }}
+      archive_name: ${{ steps.plan.outputs.archive_name }}
+    env:
+      INPUT_PACKAGES: ${{ inputs.packages || '' }}
+      INPUT_SHARDS: ${{ inputs.shards || 4 }}
+    steps:
+      - name: Plan shard count and validate main invariant
+        id: plan
+        run: |
+          set -euo pipefail
+          mapfile -t pkgs < <(tr -s '[:space:]' '\n' <<< "$INPUT_PACKAGES" | sed '/^$/d')
+          if [[ "$GITHUB_REF" == refs/heads/main ]] && (( ${#pkgs[@]} > 0 )); then
+            echo '::error::Targeted package runs are forbidden on main; run the full workspace.'
+            exit 1
+          fi
+          for p in "${pkgs[@]}"; do
+            [[ "$p" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "invalid package name: $p" >&2; exit 1; }
+          done
+          if (( ${#pkgs[@]} == 0 )); then full=true; else full=false; fi
+          echo "full_workspace=$full" >> "$GITHUB_OUTPUT"
+          # A job output keeps this attempt's name when only failed shards are re-run.
+          echo "archive_name=nextest-archive-linux-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          [[ "$INPUT_SHARDS" =~ ^[1-8]$ ]] || { echo "shards must be 1..8, got $INPUT_SHARDS" >&2; exit 1; }
+          if (( ${#pkgs[@]} == 0 && INPUT_SHARDS > 1 )); then
+            {
+              echo "shards=[$(seq -s, 1 "$INPUT_SHARDS")]"
+              echo "shard_count=$INPUT_SHARDS"
+              echo 'run_shards=true'
+            } >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo 'shards=[]'
+              echo 'shard_count=0'
+              echo 'run_shards=false'
+            } >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@fb523f40495206854c36b250850817ae0f83e3d1 # 1.99.0
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086 # the package list is split on purpose
+          sudo apt-get install -y --no-install-recommends $APT_BUILD_DEPS
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: linux-quick-test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: cargo-nextest@0.9.148
+      # Single-instance tests need a private runtime folder, which runners do not provide.
+      - name: Create XDG_RUNTIME_DIR
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/xdg"
+          chmod 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+      - name: Build test archive
+        if: steps.plan.outputs.run_shards == 'true'
+        run: |
+          set -euo pipefail
+          args=(nextest archive --workspace)
+          if [[ -f .config/nextest.toml ]] && grep -qE '^\[profile\.ci\]' .config/nextest.toml; then
+            args+=(--profile ci)
+          fi
+          args+=(--archive-file nextest-archive.tar.zst)
+          cargo "${args[@]}"
+      - name: Run targeted or single-shard tests inline
+        if: steps.plan.outputs.run_shards != 'true'
+        run: |
+          set -euo pipefail
+          mapfile -t pkgs < <(tr -s '[:space:]' '\n' <<< "$INPUT_PACKAGES" | sed '/^$/d')
+          args=(nextest run)
+          for p in "${pkgs[@]}"; do args+=(-p "$p"); done
+          if (( ${#pkgs[@]} == 0 )); then args+=(--workspace); fi
+          if [[ -f .config/nextest.toml ]] && grep -qE '^\[profile\.ci\]' .config/nextest.toml; then
+            args+=(--profile ci)
+          fi
+          args+=(--no-tests=pass)
+          cargo "${args[@]}"
+      # Doc tests are not part of a nextest archive. Targeted runs skip them.
+      - name: Run doc tests
+        if: steps.plan.outputs.full_workspace == 'true'
+        run: cargo test --workspace --doc
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.plan.outputs.run_shards == 'true'
+        with:
+          name: ${{ steps.plan.outputs.archive_name }}
+          path: nextest-archive.tar.zst
+          retention-days: 1
+          compression-level: 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: junit-linux-quick-build
+          path: target/nextest/ci/junit.xml
+          retention-days: 7
+          if-no-files-found: ignore
+          overwrite: true
+
+  test:
+    needs: [detect, build]
+    if: needs.detect.outputs.has_cargo == 'true' && needs.build.outputs.run_shards == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.build.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The full build list, so test binaries never miss a shared library.
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086 # the package list is split on purpose
+          sudo apt-get install -y --no-install-recommends $APT_BUILD_DEPS
+      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: cargo-nextest@0.9.148
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.archive_name }}
+          path: .
+      - name: Create XDG_RUNTIME_DIR
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/xdg"
+          chmod 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+      - name: Run shard ${{ matrix.shard }} of ${{ needs.build.outputs.shard_count }}
+        env:
+          SHARD: ${{ matrix.shard }}/${{ needs.build.outputs.shard_count }}
+        run: |
+          set -euo pipefail
+          args=(nextest run --archive-file nextest-archive.tar.zst --extract-to . --extract-overwrite --workspace-remap .)
+          if [[ -f .config/nextest.toml ]] && grep -qE '^\[profile\.ci\]' .config/nextest.toml; then
+            args+=(--profile ci)
+          fi
+          args+=(--no-tests=pass --partition "hash:$SHARD")
+          cargo "${args[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: junit-linux-quick-shard-${{ matrix.shard }}
+          path: target/nextest/ci/junit.xml
+          retention-days: 7
+          if-no-files-found: ignore
+          overwrite: true
