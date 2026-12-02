@@ -1,0 +1,17 @@
+//! Atomic versioned settings storage (`launch.toml`) and transactional hotkey rebinding.
+//!
+//! Preserves corrupt settings files untouched on load, saves updates crash-atomically
+//! via same-folder flush+replace, and registers new hotkeys before retiring old ones.
+
+pub mod rebind;
+pub mod store;
+
+pub use rebind::{
+    HotkeyBinding, HotkeyHandle, HotkeyKey, HotkeyModifiers, HotkeyParseError, HotkeyRebinder,
+    HotkeyRegError, HotkeyRegistrar, RebindError, RebindOutcome,
+};
+pub use store::{
+    AtomicCommitter, BackdropSetting, LaunchSettings, LoadOutcome, MAX_CONFIGURED_ROOTS,
+    MAX_SETTINGS_BYTES, PlatformCommitter, ProviderToggles, SETTINGS_SCHEMA_VERSION, SettingsError,
+    SettingsStore, ThemeSetting, WindowsReplaceAction, classify_replace_error,
+};

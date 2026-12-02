@@ -35,8 +35,8 @@ use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
-    VK_SPACE,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
+    UnregisterHotKey, VK_SPACE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetMessageW, HWND_TOPMOST, IsWindowVisible, MSG,
@@ -46,6 +46,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::core::BOOL;
 
 use super::focus;
+use crate::settings::rebind::{
+    HotkeyBinding, HotkeyHandle, HotkeyModifiers, HotkeyRegError, HotkeyRegistrar,
+};
 
 const HOTKEY_ID: i32 = 1;
 
@@ -363,4 +366,81 @@ pub fn dwm_composition_enabled() -> bool {
     // SAFETY: Valid mutable `BOOL` out-pointer.
     let hr = unsafe { DwmIsCompositionEnabled(&raw mut enabled) };
     hr >= 0 && enabled != 0
+}
+
+/// Win32 [`HotkeyRegistrar`] binding global shortcuts to the calling thread's message queue.
+///
+/// Assigns monotonically increasing IDs inside Win32's application hotkey range (`1..=0xBFFF`)
+/// so transactional rebinding registers the replacement slot before retiring the previous one.
+#[derive(Debug)]
+pub struct Win32HotkeyRegistrar {
+    next_id: i32,
+}
+
+impl Default for Win32HotkeyRegistrar {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Win32HotkeyRegistrar {
+    /// Create a thread-local Win32 global hotkey registrar.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { next_id: HOTKEY_ID }
+    }
+
+    fn alloc_slot_id(&mut self) -> i32 {
+        let id = self.next_id;
+        self.next_id = if id >= 0xBFFF { HOTKEY_ID } else { id + 1 };
+        id
+    }
+}
+
+impl HotkeyRegistrar for Win32HotkeyRegistrar {
+    fn register(&mut self, binding: HotkeyBinding) -> Result<HotkeyHandle, HotkeyRegError> {
+        binding.validate()?;
+        let id = self.alloc_slot_id();
+        let mods = win32_modifiers(binding.modifiers) | MOD_NOREPEAT;
+        let vk = binding.key.virtual_key();
+        // SAFETY: Passing a null HWND binds the hotkey slot to the calling thread's message queue.
+        let ok = unsafe { RegisterHotKey(ptr::null_mut(), id, mods, vk) };
+        if ok != 0 {
+            return Ok(HotkeyHandle(id));
+        }
+        // SAFETY: Reads thread-local Win32 error immediately after failed `RegisterHotKey`.
+        let err = unsafe { GetLastError() };
+        if err == ERROR_HOTKEY_ALREADY_REGISTERED {
+            Err(HotkeyRegError::AlreadyRegistered)
+        } else {
+            Err(HotkeyRegError::OsError(err))
+        }
+    }
+
+    fn unregister(&mut self, handle: HotkeyHandle) -> Result<(), HotkeyRegError> {
+        // SAFETY: Unregisters a hotkey slot bound to this thread's null-HWND message queue.
+        let ok = unsafe { UnregisterHotKey(ptr::null_mut(), handle.0) };
+        if ok != 0 {
+            return Ok(());
+        }
+        // SAFETY: Reads thread-local Win32 error immediately after failed `UnregisterHotKey`.
+        Err(HotkeyRegError::OsError(unsafe { GetLastError() }))
+    }
+}
+
+fn win32_modifiers(mods: HotkeyModifiers) -> HOT_KEY_MODIFIERS {
+    let mut flags: HOT_KEY_MODIFIERS = 0;
+    if mods.ctrl {
+        flags |= MOD_CONTROL;
+    }
+    if mods.alt {
+        flags |= MOD_ALT;
+    }
+    if mods.shift {
+        flags |= MOD_SHIFT;
+    }
+    if mods.win {
+        flags |= MOD_WIN;
+    }
+    flags
 }
