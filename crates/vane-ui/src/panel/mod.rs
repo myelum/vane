@@ -1,0 +1,265 @@
+//! Main Vane launcher search panel view.
+//!
+//! Coordinates the search header, scope strip, virtualized grouped result list,
+//! instant answer card, keyboard navigation, and Deep Water light/dark theming.
+
+mod header;
+mod instant;
+mod keys;
+mod list;
+mod state;
+
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::theme::Theme as KitTheme;
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    Context, Entity, EventEmitter, ListAlignment, ListState, MouseButton, Subscription,
+    TestSupportExt, Window, WindowBackgroundAppearance, div, px,
+};
+use vane_core::query::{Intent, Revision, Scope, TargetId};
+use vane_core::rank::{Found, Results, Target};
+
+pub use keys::{KEY_CONTEXT, init};
+
+use list::ListEntry;
+use state::placeholder_for_scope;
+
+use crate::theme::{self, Appearance, Mode, VaneTheme, metrics};
+
+/// Callback invoked whenever the user edits the query into a new search key.
+pub type QueryCallback = Arc<dyn Fn(Revision, &str, Scope, &Intent) + Send + Sync>;
+
+/// Callback invoked when the user presses Enter on a current-revision instant answer.
+pub type CopyAnswerCallback = Arc<dyn Fn(Revision, &str) + Send + Sync>;
+
+/// Callback invoked when the user activates a ranked result row.
+pub type ActivateItemCallback = Arc<dyn Fn(Revision, &TargetId, &Target, bool) + Send + Sync>;
+
+/// Connection/index status displayed in the header status pill.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PanelStatus {
+    /// Launcher is idle and ready.
+    #[default]
+    Ready,
+    /// Active provider search in progress.
+    Searching,
+    /// Connected to the background file index with a known file count.
+    IndexReady {
+        /// Indexed file count.
+        files: u64,
+    },
+    /// Background index is currently building.
+    IndexBuilding {
+        /// Completion percentage (`0..=100`).
+        percent: u8,
+    },
+    /// Running in local-only fallback coverage.
+    Offline,
+}
+
+/// Configuration and optional callbacks for constructing a [`Panel`].
+#[derive(Default)]
+pub struct PanelConfig {
+    /// Initial light/dark/glass appearance configuration.
+    pub appearance: Appearance,
+    /// Initial header status indicator.
+    pub status: PanelStatus,
+    /// Optional callback triggered on query key changes.
+    pub on_query: Option<QueryCallback>,
+    /// Optional sink triggered when a current instant answer is copied.
+    pub on_copy_answer: Option<CopyAnswerCallback>,
+    /// Optional sink triggered when a result row is activated.
+    pub on_activate: Option<ActivateItemCallback>,
+}
+
+/// Typed events emitted by [`Panel`] for host window integration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PanelEvent {
+    /// Query text or intent changed and requires fresh results for `revision`.
+    QueryChanged {
+        /// New active search revision.
+        revision: Revision,
+        /// Raw text in the search field.
+        raw: String,
+        /// Selected scope strip entry.
+        scope: Scope,
+        /// Parsed typed intent.
+        intent: Intent,
+    },
+    /// Current-revision instant answer text was copied via Enter or double-click.
+    CopyAnswer {
+        /// Revision that produced the copied answer.
+        revision: Revision,
+        /// Exact ungrouped copy string.
+        text: String,
+    },
+    /// User activated a ranked result row.
+    ActivateItem {
+        /// Revision at activation time.
+        revision: Revision,
+        /// Stable target identity of the activated row.
+        id: TargetId,
+        /// Typed target payload.
+        target: Target,
+        /// `true` for Shift+Enter / secondary activation.
+        secondary: bool,
+    },
+    /// User pressed Escape on an already empty All-scope panel.
+    Dismiss,
+}
+
+/// GPUI search panel view hosting the search input, scope strip, instant answer, and result list.
+pub struct Panel {
+    input: Entity<InputState>,
+    list_state: ListState,
+    appearance: Appearance,
+    status: PanelStatus,
+    status_notice: Option<String>,
+    scope: Scope,
+    intent: Intent,
+    revision: Revision,
+    found: Found,
+    results: Results,
+    answer_revision: Option<Revision>,
+    entries: Vec<ListEntry>,
+    selected_slot: usize,
+    selected_target: Option<TargetId>,
+    on_query: Option<QueryCallback>,
+    on_copy_answer: Option<CopyAnswerCallback>,
+    on_activate: Option<ActivateItemCallback>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<PanelEvent> for Panel {}
+
+impl Panel {
+    /// Create a new search panel, apply its theme, and focus the search input.
+    pub fn new(config: PanelConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder_for_scope(Scope::All)));
+        let subscriptions = vec![
+            cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.on_input_edited(window, cx);
+                }
+            }),
+            cx.observe_window_appearance(window, |this, window, cx| {
+                this.apply_appearance(window, cx);
+            }),
+        ];
+        let mut panel = Self {
+            input,
+            list_state: ListState::new(0, ListAlignment::Top, metrics::LIST_OVERDRAW),
+            appearance: config.appearance,
+            status: config.status,
+            status_notice: None,
+            scope: Scope::All,
+            intent: Intent::Browse,
+            revision: Revision(0),
+            found: Found::default(),
+            results: Results::default(),
+            answer_revision: None,
+            entries: Vec::new(),
+            selected_slot: 0,
+            selected_target: None,
+            on_query: config.on_query,
+            on_copy_answer: config.on_copy_answer,
+            on_activate: config.on_activate,
+            _subscriptions: subscriptions,
+        };
+        panel.apply_appearance(window, cx);
+        panel.focus_input(window, cx);
+        panel
+    }
+
+    /// Focus the search input field.
+    pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// Update the header status pill.
+    pub fn set_status(&mut self, status: PanelStatus, cx: &mut Context<Self>) {
+        if self.status != status {
+            self.status = status;
+            cx.notify();
+        }
+    }
+
+    /// Replace the active appearance and refresh theme tokens immediately.
+    pub fn set_appearance(
+        &mut self,
+        appearance: Appearance,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.appearance = appearance;
+        self.apply_appearance(window, cx);
+    }
+
+    /// Cycle between System, Light, and Dark themes.
+    pub fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.appearance.choice = self.appearance.choice.next();
+        self.apply_appearance(window, cx);
+    }
+
+    fn apply_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mode = self.appearance.mode(Mode::of(window.appearance()));
+        let glass = self.appearance.glass_active();
+        theme::apply(mode, glass, cx);
+        cx.set_reduce_motion(self.appearance.reduce_motion);
+        window.set_background_appearance(if glass {
+            WindowBackgroundAppearance::Blurred
+        } else {
+            WindowBackgroundAppearance::Opaque
+        });
+        cx.notify();
+    }
+}
+
+impl Render for Panel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = VaneTheme::get(cx).palette;
+        let ui_font = KitTheme::global(cx).font_family.clone();
+        let narrow = window.viewport_size().width < metrics::NARROW_THRESHOLD;
+
+        div()
+            .id("vane-panel")
+            .key_context(KEY_CONTEXT)
+            .map(|root| keys::attach(root, cx))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.focus_input(window, cx)),
+            )
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(palette.panel)
+            .border_1()
+            .border_color(palette.edge)
+            .rounded(metrics::RADIUS)
+            .font_family(ui_font)
+            .text_size(metrics::TEXT_BODY)
+            .text_color(palette.text)
+            .child(self.render_header(narrow, cx))
+            .child(self.render_scope_strip(narrow, cx))
+            .child(self.render_list_body(narrow, cx))
+            .child(self.render_footer(narrow, cx))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(metrics::RADIUS)
+                    .right(metrics::RADIUS)
+                    .h(px(1.0))
+                    .bg(palette.specular),
+            )
+            .test_support()
+    }
+}

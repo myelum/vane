@@ -2,6 +2,10 @@
 //!
 //! Wraps `gpui-kit` and uses system fonts with bundled component icons from `gpui-kit-assets`.
 
+pub mod l10n;
+pub mod panel;
+pub mod theme;
+
 use gpui_kit::AssetSource;
 use gpui_kit::assets::Assets;
 
