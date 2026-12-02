@@ -1,0 +1,301 @@
+//! Resident launcher host orchestration connecting `vane-ui` to OS windowing and search.
+//!
+//! Owns platform window hosts, background `SearchCoordinator` bridging (so the UI thread
+//! never holds locks or blocks on search/calc), and optional non-blocking telemetry output.
+
+pub mod focus;
+#[cfg(windows)]
+pub mod windows;
+
+use std::io::{self, Write};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use vane_core::query::{Intent, Revision, Scope};
+use vane_ui::panel::{PanelStatus, QueryCallback};
+#[cfg(not(windows))]
+use vane_ui::summon::{FocusOutcome, MonitorWorkArea, NativeWindowHandle, RectPx};
+use vane_ui::summon::{
+    HostCommander, PanelUpdate, PanelUpdater, ResidentConfig, WindowHost, run_resident,
+};
+#[cfg(not(windows))]
+use vane_ui::theme::SystemAccessibility;
+use vane_ui::theme::{Appearance, BackdropPreference, ThemeChoice};
+
+use crate::search::{SearchCoordinator, SearchPatch, SearchProvider};
+
+const QUERY_CHANNEL_CAPACITY: usize = 16;
+const TELEMETRY_CHANNEL_CAPACITY: usize = 64;
+const COORDINATOR_WAIT_SLICE: Duration = Duration::from_millis(25);
+
+/// Launch options for Vane's resident desktop session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResidentOptions {
+    /// Preferred light, dark, or system theme choice.
+    pub theme: ThemeChoice,
+    /// Preferred backdrop material (overridden to opaque matte when OS a11y requires it).
+    pub backdrop: BackdropPreference,
+    /// User opt-in to reduced motion.
+    pub reduce_motion: bool,
+    /// Emit structured `vane::telemetry` lines to stderr via a non-blocking background writer.
+    pub trace_stderr: bool,
+}
+
+impl Default for ResidentOptions {
+    fn default() -> Self {
+        Self {
+            theme: ThemeChoice::System,
+            backdrop: BackdropPreference::Acrylic,
+            reduce_motion: false,
+            trace_stderr: false,
+        }
+    }
+}
+
+/// Boot Vane's pre-created hidden frameless resident window hosting `Panel` + `SearchCoordinator`.
+pub fn launch_resident(options: ResidentOptions) {
+    let started_at = Instant::now();
+    if options.trace_stderr {
+        install_stderr_telemetry_subscriber();
+    }
+
+    let host = create_platform_host();
+    let accessibility = host.system_accessibility();
+    let appearance = Appearance {
+        choice: options.theme,
+        backdrop: options.backdrop,
+        user_reduce_motion: options.reduce_motion,
+        accessibility,
+    };
+
+    let (query_tx, query_rx) = mpsc::sync_channel::<QueryRequest>(QUERY_CHANNEL_CAPACITY);
+    let on_query: QueryCallback = Arc::new(move |revision, raw, scope, _intent| {
+        let _ = query_tx.try_send(QueryRequest {
+            revision,
+            raw: raw.to_owned(),
+            scope,
+        });
+    });
+
+    let config = ResidentConfig {
+        host,
+        appearance,
+        status: PanelStatus::Ready,
+        on_query: Some(on_query),
+        on_copy_answer: None,
+        on_activate: None,
+        on_ready: Some(Box::new(move |commander, updater, _handle| {
+            start_search_pump(query_rx, updater);
+            start_platform_listeners(commander);
+            let ready_us = started_at.elapsed().as_micros();
+            tracing::info!(
+                target: "vane::telemetry",
+                startup_to_ready_us = ready_us,
+                "resident_ready"
+            );
+        })),
+    };
+
+    run_resident(config);
+}
+
+#[cfg(windows)]
+fn create_platform_host() -> Arc<dyn WindowHost> {
+    windows::WindowsHost::new()
+}
+
+#[cfg(not(windows))]
+fn create_platform_host() -> Arc<dyn WindowHost> {
+    Arc::new(FallbackHost)
+}
+
+#[cfg(windows)]
+fn start_platform_listeners(commander: HostCommander) {
+    match windows::HotkeyListener::spawn(commander) {
+        Ok(listener) => {
+            // Keep the dedicated hotkey thread alive for the process lifetime.
+            let _ = HOTKEY_LISTENER.set(listener);
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not start global hotkey listener");
+        }
+    }
+}
+
+#[cfg(windows)]
+static HOTKEY_LISTENER: OnceLock<windows::HotkeyListener> = OnceLock::new();
+
+#[cfg(not(windows))]
+fn start_platform_listeners(_commander: HostCommander) {}
+
+/// Non-Windows development fallback host (starts visible, probes optional env a11y flags).
+#[cfg(not(windows))]
+struct FallbackHost;
+
+#[cfg(not(windows))]
+impl WindowHost for FallbackHost {
+    fn system_accessibility(&self) -> SystemAccessibility {
+        let env_on = |name: &str| std::env::var_os(name).is_some_and(|v| v != "0");
+        SystemAccessibility {
+            high_contrast: env_on("VANE_HIGH_CONTRAST"),
+            reduced_transparency: env_on("VANE_REDUCE_TRANSPARENCY"),
+            reduced_motion: env_on("VANE_REDUCE_MOTION"),
+            backdrop_supported: false,
+        }
+    }
+
+    fn configure_window(&self, _handle: NativeWindowHandle) {}
+
+    fn invoking_monitor(&self) -> Option<MonitorWorkArea> {
+        None
+    }
+
+    fn show_and_focus(&self, _handle: NativeWindowHandle, _target: Option<RectPx>) -> FocusOutcome {
+        FocusOutcome::Focused
+    }
+
+    fn hide(&self, _handle: NativeWindowHandle) {}
+
+    fn is_visible_and_focused(&self, _handle: NativeWindowHandle) -> bool {
+        true
+    }
+
+    fn starts_hidden(&self) -> bool {
+        false
+    }
+}
+
+struct QueryRequest {
+    revision: Revision,
+    raw: String,
+    scope: Scope,
+}
+
+/// Built-in default provider until index, local, and app/window providers attach in later atoms.
+///
+/// `SearchCoordinator`'s calculator worker still evaluates live expressions (`= 1920 * 1080 / 16`).
+struct IdleProvider;
+
+impl SearchProvider for IdleProvider {
+    fn search(&self, _intent: &Intent, _cancel: &AtomicBool, _emit: &mut dyn FnMut(SearchPatch)) {}
+}
+
+fn start_search_pump(rx: mpsc::Receiver<QueryRequest>, updater: PanelUpdater) {
+    let builder = thread::Builder::new().name("vane-search-pump".to_owned());
+    let spawned = builder.spawn(move || run_search_pump(rx, updater));
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "could not spawn search pump thread");
+    }
+}
+
+fn run_search_pump(rx: mpsc::Receiver<QueryRequest>, updater: PanelUpdater) {
+    let Ok(mut coordinator) = SearchCoordinator::new(Arc::new(IdleProvider)) else {
+        tracing::warn!("could not start background SearchCoordinator");
+        return;
+    };
+    let mut active_ui_revision = Revision(0);
+    loop {
+        while let Ok(req) = rx.try_recv() {
+            active_ui_revision = req.revision;
+            let _ = coordinator.submit(&req.raw, req.scope);
+        }
+        if coordinator.wait_next(COORDINATOR_WAIT_SLICE) && active_ui_revision.0 > 0 {
+            let _ = updater.try_send(PanelUpdate::Results {
+                revision: active_ui_revision,
+                results: coordinator.results().clone(),
+            });
+        }
+        if !coordinator.is_settled() {
+            continue;
+        }
+        let Ok(req) = rx.recv() else {
+            break;
+        };
+        active_ui_revision = req.revision;
+        let _ = coordinator.submit(&req.raw, req.scope);
+    }
+}
+
+/// Lightweight zero-dependency `tracing` subscriber that prints `vane::telemetry` events on a
+/// background thread so `--trace` never performs synchronous I/O on the summon path.
+struct AsyncTelemetrySubscriber {
+    tx: SyncSender<String>,
+}
+
+impl tracing::Subscriber for AsyncTelemetrySubscriber {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "vane::telemetry"
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if event.metadata().target() != "vane::telemetry" {
+            return;
+        }
+        let mut line = String::from("vane_telemetry");
+        let mut visitor = LineVisitor(&mut line);
+        event.record(&mut visitor);
+        let _ = self.tx.try_send(line);
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+struct LineVisitor<'a>(&'a mut String);
+
+impl tracing::field::Visit for LineVisitor<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, " {}={value:?}", field.name());
+    }
+
+    fn record_u128(&mut self, field: &tracing::field::Field, value: u128) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, " {}={value}", field.name());
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, " {}={value}", field.name());
+    }
+
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, " {}={value}", field.name());
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, " {}={value}", field.name());
+    }
+}
+
+static TELEMETRY_INSTALLED: OnceLock<()> = OnceLock::new();
+
+fn install_stderr_telemetry_subscriber() {
+    TELEMETRY_INSTALLED.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<String>(TELEMETRY_CHANNEL_CAPACITY);
+        let _ = thread::Builder::new()
+            .name("vane-telemetry".to_owned())
+            .spawn(move || {
+                let stderr = io::stderr();
+                for line in rx {
+                    let mut lock = stderr.lock();
+                    let _ = writeln!(lock, "{line}");
+                }
+            });
+        let _ = tracing::subscriber::set_global_default(AsyncTelemetrySubscriber { tx });
+    });
+}

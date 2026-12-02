@@ -4,6 +4,7 @@
 
 pub mod l10n;
 pub mod panel;
+pub mod summon;
 pub mod theme;
 
 use gpui_kit::AssetSource;

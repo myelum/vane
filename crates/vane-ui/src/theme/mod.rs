@@ -1,15 +1,18 @@
-//! Deep Water light/dark theme management and Vane amber accent tokens.
+//! Deep Water light/dark theme management, accessibility precedence, and Vane amber tokens.
 //!
-//! Mirrors Vane semantic tokens into `gpui-kit` while preserving platform system fonts.
+//! Mirrors Vane semantic tokens into `gpui-kit` while preserving platform system fonts and
+//! guaranteeing that OS accessibility overrides (High Contrast, Reduced Transparency,
+//! Reduced Motion) always take precedence over user cosmetic preferences.
 
 pub mod metrics;
+pub mod motion;
 pub mod palette;
 
 use std::time::Duration;
 
 use gpui_kit::component::input::CursorBlink;
 use gpui_kit::component::theme::{Theme as KitTheme, ThemeMode};
-use gpui_kit::{App, Global, WindowAppearance};
+use gpui_kit::{App, Global, WindowAppearance, WindowBackgroundAppearance};
 
 pub use palette::Palette;
 
@@ -61,35 +64,98 @@ impl Mode {
     }
 }
 
-/// Combined user and accessibility appearance settings for the launcher panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Appearance {
-    /// Selected light, dark, or system theme preference.
-    pub choice: ThemeChoice,
-    /// Whether translucent backdrop surfaces are preferred.
-    pub glass: bool,
-    /// Whether reduced motion is active.
-    pub reduce_motion: bool,
-    /// System high-contrast or reduced-transparency override forcing opaque surfaces.
-    pub transparency_blocked: bool,
+/// Preferred native window backdrop material when allowed by OS accessibility and compositor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackdropPreference {
+    /// Solid opaque matte surface tokens.
+    #[default]
+    Opaque,
+    /// DWM Acrylic blurred translucent backdrop.
+    Acrylic,
+    /// Windows 11 Mica desktop-tinted backdrop.
+    Mica,
+    /// Windows 11 Mica Alt backdrop.
+    MicaAlt,
 }
 
-impl Default for Appearance {
-    fn default() -> Self {
-        Self {
-            choice: ThemeChoice::System,
-            glass: false,
-            reduce_motion: false,
-            transparency_blocked: false,
+impl BackdropPreference {
+    /// Map this backdrop preference into GPUI's native `WindowBackgroundAppearance`.
+    #[must_use]
+    pub const fn to_window_background(self) -> WindowBackgroundAppearance {
+        match self {
+            Self::Opaque => WindowBackgroundAppearance::Opaque,
+            Self::Acrylic => WindowBackgroundAppearance::Blurred,
+            Self::Mica => WindowBackgroundAppearance::MicaBackdrop,
+            Self::MicaAlt => WindowBackgroundAppearance::MicaAltBackdrop,
         }
     }
 }
 
+/// Operating-system accessibility and compositor constraints.
+///
+/// System accessibility flags always override user cosmetic preferences (Decision D4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SystemAccessibility {
+    /// High Contrast theme mode is active (forces opaque matte surfaces).
+    pub high_contrast: bool,
+    /// Transparency effects are disabled in OS settings (forces opaque matte surfaces).
+    pub reduced_transparency: bool,
+    /// Client-area animation effects are disabled in OS settings (disables motion).
+    pub reduced_motion: bool,
+    /// Native compositor supports DWM Acrylic/Mica backdrops.
+    pub backdrop_supported: bool,
+}
+
+/// Combined user cosmetic preferences and OS accessibility overrides for the launcher panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Appearance {
+    /// Selected light, dark, or system theme preference.
+    pub choice: ThemeChoice,
+    /// User-preferred backdrop material (overridden to `Opaque` by accessibility/support gates).
+    pub backdrop: BackdropPreference,
+    /// User opt-in to reduced motion (combined via OR with `accessibility.reduced_motion`).
+    pub user_reduce_motion: bool,
+    /// Operating-system accessibility and compositor overrides.
+    pub accessibility: SystemAccessibility,
+}
+
 impl Appearance {
-    /// `true` when translucent glass surfaces may be used.
+    /// Return a copy of this appearance with refreshed OS `accessibility` flags.
+    #[must_use]
+    pub const fn with_accessibility(mut self, accessibility: SystemAccessibility) -> Self {
+        self.accessibility = accessibility;
+        self
+    }
+
+    /// Resolve the active backdrop after enforcing OS High Contrast, Reduced Transparency,
+    /// and compositor support precedence.
+    #[must_use]
+    pub const fn effective_backdrop(self) -> BackdropPreference {
+        if self.accessibility.high_contrast
+            || self.accessibility.reduced_transparency
+            || !self.accessibility.backdrop_supported
+        {
+            return BackdropPreference::Opaque;
+        }
+        self.backdrop
+    }
+
+    /// `true` when translucent glass tokens may be used (false under matte/a11y fallback).
     #[must_use]
     pub const fn glass_active(self) -> bool {
-        self.glass && !self.transparency_blocked
+        !matches!(self.effective_backdrop(), BackdropPreference::Opaque)
+    }
+
+    /// `true` when animations must be disabled (system accessibility overrides user preference).
+    #[must_use]
+    pub const fn reduce_motion_active(self) -> bool {
+        self.accessibility.reduced_motion || self.user_reduce_motion
+    }
+
+    /// Resolve GPUI's native `WindowBackgroundAppearance` respecting accessibility precedence.
+    #[must_use]
+    pub const fn window_background(self) -> WindowBackgroundAppearance {
+        self.effective_backdrop().to_window_background()
     }
 
     /// Resolve the active polarity against the current OS `system` polarity.
@@ -158,8 +224,9 @@ pub fn apply(mode: Mode, glass: bool, cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// Resolve and apply `appearance` against the current OS window appearance.
+/// Resolve and apply `appearance` against the current OS window appearance and motion settings.
 pub fn prepare_theme(appearance: Appearance, cx: &mut App) {
     let mode = appearance.mode(Mode::of(cx.window_appearance()));
+    cx.set_reduce_motion(appearance.reduce_motion_active());
     apply(mode, appearance.glass_active(), cx);
 }

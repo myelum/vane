@@ -62,3 +62,8 @@ hint-escape-hide = Hide
 key-enter = Enter
 key-arrows = ↑↓
 key-esc = Esc
+
+# Resident summon and global shortcut notices
+hotkey-fallback = Alt+Space is in use — using { $shortcut }
+hotkey-unavailable = Global shortcut unavailable — Alt+Space and Ctrl+Alt+Space are in use
+focus-denied = Could not bring Vane to the front

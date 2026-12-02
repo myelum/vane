@@ -20,7 +20,10 @@ use vane_core::rank::{
 use super::list::safe_byte_ranges;
 use super::{Panel, PanelConfig, PanelEvent, PanelStatus, init};
 use crate::l10n;
-use crate::theme::{Appearance, Mode, ThemeChoice, VaneTheme, metrics, prepare_theme};
+use crate::theme::{
+    Appearance, BackdropPreference, Mode, SystemAccessibility, ThemeChoice, VaneTheme, metrics,
+    prepare_theme,
+};
 
 struct Harness {
     window: AnyWindowHandle,
@@ -38,9 +41,9 @@ fn open_panel(
 ) -> Harness {
     let appearance = Appearance {
         choice,
-        glass: false,
-        reduce_motion: true,
-        transparency_blocked: false,
+        backdrop: BackdropPreference::Opaque,
+        user_reduce_motion: true,
+        accessibility: SystemAccessibility::default(),
     };
     let copied: Arc<Mutex<Vec<(Revision, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let activated: Arc<Mutex<Vec<(Revision, TargetId, bool)>>> = Arc::new(Mutex::new(Vec::new()));

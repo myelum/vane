@@ -2,6 +2,7 @@
 //!
 //! Owns platform integrations and background I/O clients outside the GPUI-free core.
 
+pub mod host;
 pub mod index;
 pub mod local;
 pub mod search;

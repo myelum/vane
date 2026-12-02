@@ -19,7 +19,7 @@ use gpui_kit::component::theme::Theme as KitTheme;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Context, Entity, EventEmitter, ListAlignment, ListState, MouseButton, Subscription,
-    TestSupportExt, Window, WindowBackgroundAppearance, div, px,
+    TestSupportExt, Window, div, px,
 };
 use vane_core::query::{Intent, Revision, Scope, TargetId};
 use vane_core::rank::{Found, Results, Target};
@@ -32,7 +32,7 @@ pub(crate) use list::command_icon;
 use list::ListEntry;
 use state::placeholder_for_scope;
 
-use crate::theme::{self, Appearance, Mode, VaneTheme, metrics};
+use crate::theme::{self, Appearance, Mode, SystemAccessibility, VaneTheme, metrics, motion};
 
 /// Callback invoked whenever the user edits the query into a new search key.
 pub type QueryCallback = Arc<dyn Fn(Revision, &str, Scope, &Intent) + Send + Sync>;
@@ -132,6 +132,7 @@ pub struct Panel {
     entries: Vec<ListEntry>,
     selected_slot: usize,
     selected_target: Option<TargetId>,
+    summon_seq: u64,
     on_query: Option<QueryCallback>,
     on_copy_answer: Option<CopyAnswerCallback>,
     on_activate: Option<ActivateItemCallback>,
@@ -170,6 +171,7 @@ impl Panel {
             entries: Vec::new(),
             selected_slot: 0,
             selected_target: None,
+            summon_seq: 0,
             on_query: config.on_query,
             on_copy_answer: config.on_copy_answer,
             on_activate: config.on_activate,
@@ -183,6 +185,55 @@ impl Panel {
     /// Focus the search input field.
     pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// Prepare the panel for an incoming summon without performing any I/O or blocking work.
+    ///
+    /// Resets any leftover query/scope, bumps the summon animation counter, and focuses the input.
+    pub fn prepare_summon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.summon_seq = self.summon_seq.wrapping_add(1);
+        let has_query = !self.input.read(cx).value().is_empty();
+        if has_query || self.scope != Scope::All {
+            self.scope = Scope::All;
+            self.clear_query(window, cx);
+        } else {
+            self.focus_input(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Observe window focus loss (`WM_ACTIVATE` inactive / blur) and emit [`PanelEvent::Dismiss`].
+    pub fn observe_blur_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let subscription = cx.observe_window_activation(window, |_, window, cx| {
+            if !window.is_window_active() {
+                cx.emit(PanelEvent::Dismiss);
+            }
+        });
+        self._subscriptions.push(subscription);
+    }
+
+    /// Display a concise localized notice in the footer status slot.
+    pub fn show_notice(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.status_notice = Some(text.into());
+        cx.notify();
+    }
+
+    /// Currently active footer status notice, if any.
+    #[must_use]
+    pub fn notice(&self) -> Option<&str> {
+        self.status_notice.as_deref()
+    }
+
+    /// Total number of summons prepared by this panel instance.
+    #[must_use]
+    pub const fn summon_count(&self) -> u64 {
+        self.summon_seq
+    }
+
+    /// Active appearance configuration (user preferences plus OS accessibility overrides).
+    #[must_use]
+    pub const fn appearance(&self) -> Appearance {
+        self.appearance
     }
 
     /// Update the header status pill.
@@ -204,6 +255,17 @@ impl Panel {
         self.apply_appearance(window, cx);
     }
 
+    /// Refresh operating-system accessibility overrides without changing user preferences.
+    pub fn set_accessibility(
+        &mut self,
+        accessibility: SystemAccessibility,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.appearance = self.appearance.with_accessibility(accessibility);
+        self.apply_appearance(window, cx);
+    }
+
     /// Cycle between System, Light, and Dark themes.
     pub fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.appearance.choice = self.appearance.choice.next();
@@ -214,12 +276,8 @@ impl Panel {
         let mode = self.appearance.mode(Mode::of(window.appearance()));
         let glass = self.appearance.glass_active();
         theme::apply(mode, glass, cx);
-        cx.set_reduce_motion(self.appearance.reduce_motion);
-        window.set_background_appearance(if glass {
-            WindowBackgroundAppearance::Blurred
-        } else {
-            WindowBackgroundAppearance::Opaque
-        });
+        cx.set_reduce_motion(self.appearance.reduce_motion_active());
+        window.set_background_appearance(self.appearance.window_background());
         cx.notify();
     }
 }
@@ -229,8 +287,9 @@ impl Render for Panel {
         let palette = VaneTheme::get(cx).palette;
         let ui_font = KitTheme::global(cx).font_family.clone();
         let narrow = window.viewport_size().width < metrics::NARROW_THRESHOLD;
+        let reduce_motion = self.appearance.reduce_motion_active();
 
-        div()
+        let panel = div()
             .id("vane-panel")
             .key_context(KEY_CONTEXT)
             .map(|root| keys::attach(root, cx))
@@ -263,6 +322,7 @@ impl Render for Panel {
                     .h(px(1.0))
                     .bg(palette.specular),
             )
-            .test_support()
+            .test_support();
+        motion::summon(panel, self.summon_seq, reduce_motion)
     }
 }
