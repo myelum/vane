@@ -1,8 +1,8 @@
 name: windows-quick
 
-# Parallel Windows clippy + build-once nextest archive + parallel test shards (or inline targeted
-# crates on non-main branches). A manual run with `build_bin` also uploads those binaries as the
-# vm-bin-<sha> artifact for Windows VM GUI verification.
+# Windows CI pipeline: fmt --check, Windows-safe xtask static (size), locked clippy, doc tests,
+# and a build-once locked nextest archive with parallel test shards. Linux owns deny/audit/taplo/typos.
+# A manual run with `build_bin` also uploads those locked binaries as vm-bin-<sha> for VM verification.
 on:
   push:
     branches: [main]
@@ -24,12 +24,13 @@ on:
         required: false
         type: string
         default: ""
+      # Default to release for VM perf/RAM measurements; opt into vm-fast only for quick visual spot-checks.
       build_profile:
         description: "Cargo profile for build_bin"
         required: false
         type: choice
         options: [release, vm-fast, dev]
-        default: vm-fast
+        default: release
 
 permissions:
   contents: read
@@ -42,30 +43,14 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # These need the build host: the toolchain, workspace build, or gpui-kit icons that debug
+  # builds read from the cargo registry (rust-embed without debug-embed); shard runners have none.
+  BUILD_HOST_TESTS: "package(xtask) | (package(vane-ui) & test(default_assets_exposes_bundled_icons))"
 
 jobs:
-  detect:
-    runs-on: windows-latest
-    timeout-minutes: 5
-    outputs:
-      has_cargo: ${{ steps.check.outputs.has_cargo }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Detect Rust workspace
-        id: check
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if (Test-Path -LiteralPath 'Cargo.toml') {
-            'has_cargo=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          } else {
-            'has_cargo=false' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-            Write-Host 'No Cargo.toml found yet; skipping Cargo jobs.'
-          }
-
+  # Windows gate: fmt --check, Windows-safe xtask static (size), and locked clippy.
+  # Linux CI owns cargo-deny, cargo-audit, taplo, and typos.
   clippy:
-    needs: detect
-    if: needs.detect.outputs.has_cargo == 'true'
     runs-on: windows-latest
     timeout-minutes: 45
     env:
@@ -80,7 +65,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@fb523f40495206854c36b250850817ae0f83e3d1 # 1.99.0
         with:
-          components: clippy
+          components: rustfmt, clippy
       - name: Enable bundled rust-lld as lld-link
         shell: pwsh
         run: |
@@ -96,12 +81,18 @@ jobs:
         with:
           shared-key: win-clippy
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run Windows-safe static checks (fmt + size)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & cargo xtask static --windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run clippy
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $args = [Collections.Generic.List[string]]::new()
-          $args.Add('clippy')
+          $args.AddRange([string[]]@('clippy', '--locked'))
           $pkgs = @($env:INPUT_PACKAGES -split '\s+' | Where-Object { $_ })
           if ($pkgs.Count -gt 0) {
             foreach ($p in $pkgs) {
@@ -117,8 +108,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   build:
-    needs: detect
-    if: needs.detect.outputs.has_cargo == 'true'
     runs-on: windows-latest
     timeout-minutes: 60
     outputs:
@@ -142,6 +131,8 @@ jobs:
           foreach ($p in $pkgs) {
             if ($p -notmatch '^[A-Za-z0-9_-]+$') { throw "invalid package name: $p" }
           }
+          $full = if ($pkgs.Count -eq 0) { 'true' } else { 'false' }
+          "full_workspace=$full" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           $requested = [int]$env:INPUT_SHARDS
           if ($requested -lt 1 -or $requested -gt 8) { throw "shards must be 1..8, got $requested" }
           # A job output keeps this attempt's name when only failed shards are re-run.
@@ -177,18 +168,14 @@ jobs:
       - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
         with:
           tool: cargo-nextest@0.9.148
-      - name: Build test archive
+      - name: Build test archive and run build-host tests
         if: steps.plan.outputs.run_shards == 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $args = [Collections.Generic.List[string]]::new()
-          $args.AddRange([string[]]@('nextest', 'archive', '--workspace'))
-          if ((Test-Path -LiteralPath '.config/nextest.toml') -and (Select-String -LiteralPath '.config/nextest.toml' -Pattern '^\[profile\.ci\]' -Quiet)) {
-            $args.AddRange([string[]]@('--profile', 'ci'))
-          }
-          $args.AddRange([string[]]@('--archive-file', 'nextest-archive.tar.zst'))
-          & cargo @args
+          & cargo nextest archive --locked --workspace --profile ci --archive-file nextest-archive.tar.zst
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & cargo nextest run --locked --workspace --profile ci -E $env:BUILD_HOST_TESTS
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run targeted or single-shard tests inline
         if: steps.plan.outputs.run_shards != 'true'
@@ -196,18 +183,23 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $args = [Collections.Generic.List[string]]::new()
-          $args.AddRange([string[]]@('nextest', 'run'))
+          $args.AddRange([string[]]@('nextest', 'run', '--locked'))
           $pkgs = @($env:INPUT_PACKAGES -split '\s+' | Where-Object { $_ })
           if ($pkgs.Count -gt 0) {
             foreach ($p in $pkgs) { $args.Add('-p'); $args.Add($p) }
           } else {
             $args.Add('--workspace')
           }
-          if ((Test-Path -LiteralPath '.config/nextest.toml') -and (Select-String -LiteralPath '.config/nextest.toml' -Pattern '^\[profile\.ci\]' -Quiet)) {
-            $args.AddRange([string[]]@('--profile', 'ci'))
-          }
-          $args.Add('--no-tests=pass')
+          $args.AddRange([string[]]@('--profile', 'ci', '--no-tests=pass'))
           & cargo @args
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # Doc tests are not part of a nextest archive. Targeted runs skip them.
+      - name: Run doc tests
+        if: steps.plan.outputs.full_workspace == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & cargo test --locked --workspace --doc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.plan.outputs.run_shards == 'true'
@@ -226,8 +218,8 @@ jobs:
           overwrite: true
 
   test:
-    needs: [detect, build]
-    if: needs.detect.outputs.has_cargo == 'true' && needs.build.outputs.run_shards == 'true'
+    needs: [build]
+    if: needs.build.outputs.run_shards == 'true'
     runs-on: windows-latest
     timeout-minutes: 45
     strategy:
@@ -243,17 +235,20 @@ jobs:
         with:
           name: ${{ needs.build.outputs.archive_name }}
           path: .
+      # Archive binaries were built with --locked; nextest forbids --locked alongside --archive-file.
       - name: Run shard ${{ matrix.shard }} of ${{ needs.build.outputs.shard_count }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $args = [Collections.Generic.List[string]]::new()
-          $args.AddRange([string[]]@('nextest', 'run', '--archive-file', 'nextest-archive.tar.zst', '--extract-to', '.', '--extract-overwrite', '--workspace-remap', '.'))
-          if ((Test-Path -LiteralPath '.config/nextest.toml') -and (Select-String -LiteralPath '.config/nextest.toml' -Pattern '^\[profile\.ci\]' -Quiet)) {
-            $args.AddRange([string[]]@('--profile', 'ci'))
-          }
-          $args.AddRange([string[]]@('--no-tests=pass', '--partition', 'hash:${{ matrix.shard }}/${{ needs.build.outputs.shard_count }}'))
-          & cargo @args
+          & cargo nextest run `
+            --archive-file nextest-archive.tar.zst `
+            --extract-to . `
+            --extract-overwrite `
+            --workspace-remap . `
+            --profile ci `
+            -E "not ($env:BUILD_HOST_TESTS)" `
+            --no-tests=pass `
+            --partition "hash:${{ matrix.shard }}/${{ needs.build.outputs.shard_count }}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -266,8 +261,7 @@ jobs:
 
   # Binaries for Windows VM testing, uploaded as vm-bin-<sha>.
   build-vm-bin:
-    needs: detect
-    if: ${{ needs.detect.outputs.has_cargo == 'true' && github.event_name == 'workflow_dispatch' && inputs.build_bin != '' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_bin != '' }}
     runs-on: windows-latest
     timeout-minutes: 75
     env:
@@ -312,9 +306,7 @@ jobs:
           $pkgs = @($env:INPUT_BUILD_BIN -split '\s+' | Where-Object { $_ })
           foreach ($p in $pkgs) {
             $cargoArgs = [Collections.Generic.List[string]]::new()
-            $cargoArgs.Add('build')
-            if (Test-Path -LiteralPath 'Cargo.lock') { $cargoArgs.Add('--locked') }
-            $cargoArgs.AddRange([string[]]@('-p', $p, '--message-format=json-render-diagnostics'))
+            $cargoArgs.AddRange([string[]]@('build', '--locked', '-p', $p, '--message-format=json-render-diagnostics'))
             if ($env:INPUT_BUILD_PROFILE -eq 'release') {
               $cargoArgs.Add('--release')
             } elseif ($env:INPUT_BUILD_PROFILE -eq 'vm-fast') {

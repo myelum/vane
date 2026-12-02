@@ -1,0 +1,10 @@
+msrv = "1.99"
+too-many-lines-threshold = 80
+too-many-arguments-threshold = 6
+excessive-nesting-threshold = 4
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+disallowed-methods = [
+  { path = "std::process::exit", reason = "return ExitCode from main so destructors and flushes run" },
+]

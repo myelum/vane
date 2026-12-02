@@ -1,0 +1,6 @@
+# Files allowed above 600 non-test product code lines.
+# Add entries as:
+# [[exception]]
+# path = "crates/vane-ui/src/example.rs"
+# limit = 750
+# reason = "Single cohesive state machine or GPUI view"

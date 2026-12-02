@@ -1,7 +1,7 @@
 name: linux-quick
 
-# Linux CI pipeline: workspace detection, static checks + clippy, and build-once nextest archive
-# with parallel test shards (or inline targeted crates on non-main branches).
+# Linux CI pipeline: locked static checks (fmt, taplo, typos, size, deny, audit), locked clippy,
+# doc tests, and a build-once locked nextest archive with parallel test shards.
 on:
   push:
     branches: [main]
@@ -34,35 +34,12 @@ env:
   APT_BUILD_DEPS: >-
     libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev
     libfontconfig-dev libfreetype-dev libvulkan-dev libasound2-dev libzstd-dev
+  # These need the build host: the toolchain, workspace build, or gpui-kit icons that debug
+  # builds read from the cargo registry (rust-embed without debug-embed); shard runners have none.
+  BUILD_HOST_TESTS: "package(xtask) | (package(vane-ui) & test(default_assets_exposes_bundled_icons))"
 
 jobs:
-  detect:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      has_cargo: ${{ steps.check.outputs.has_cargo }}
-      has_xtask: ${{ steps.check.outputs.has_xtask }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Detect Rust workspace
-        id: check
-        run: |
-          set -euo pipefail
-          if [[ -f Cargo.toml ]]; then
-            echo 'has_cargo=true' >> "$GITHUB_OUTPUT"
-          else
-            echo 'has_cargo=false' >> "$GITHUB_OUTPUT"
-            echo 'No Cargo.toml found yet; skipping Cargo jobs.'
-          fi
-          if [[ -f xtask/Cargo.toml ]]; then
-            echo 'has_xtask=true' >> "$GITHUB_OUTPUT"
-          else
-            echo 'has_xtask=false' >> "$GITHUB_OUTPUT"
-          fi
-
   lint-static:
-    needs: detect
-    if: needs.detect.outputs.has_cargo == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
@@ -88,48 +65,21 @@ jobs:
         with:
           shared-key: linux-quick-lint
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Compute static tool list
-        id: tools
-        run: |
-          set -euo pipefail
-          tools=()
-          if [[ -f taplo.toml ]]; then tools+=("taplo@0.10.0"); fi
-          if [[ -f typos.toml ]]; then tools+=("typos@1.51.1"); fi
-          if [[ -f deny.toml ]]; then tools+=("cargo-deny@0.20.2"); fi
-          if [[ -f Cargo.lock ]]; then tools+=("cargo-audit@0.22.2"); fi
-          IFS=,; echo "list=${tools[*]}" >> "$GITHUB_OUTPUT"
       - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
-        if: steps.tools.outputs.list != ''
         with:
-          tool: ${{ steps.tools.outputs.list }}
-      - name: Run static checks
+          tool: taplo@0.10.0,typos@1.51.1,cargo-deny@0.20.2,cargo-audit@0.22.2
+      # Linux owns fmt, taplo, typos, size (via locked xtask static), cargo-deny, and cargo-audit.
+      - name: Run static and supply-chain checks
         run: |
           set -euo pipefail
-          cargo fmt --all --check
-          if [[ -f taplo.toml ]]; then taplo check; fi
-          if [[ -f typos.toml ]]; then typos; fi
-          if [[ -f deny.toml ]]; then cargo deny check; fi
-          if [[ -f Cargo.lock ]]; then cargo audit; fi
-          if [[ -f xtask/Cargo.toml ]]; then
-            cargo build --package xtask
-            help_out="$(cargo run --quiet --package xtask -- --help)"
-            if grep -qE '^[[:space:]]+static\b' <<< "$help_out"; then
-              cargo run --package xtask -- static
-            elif grep -qE '^[[:space:]]+check\b' <<< "$help_out"; then
-              cargo run --package xtask -- check
-            else
-              for sub in size l10n colors seams channels paths ratchet; do
-                if grep -qE "^[[:space:]]+${sub}\b" <<< "$help_out"; then
-                  cargo run --package xtask -- "$sub"
-                fi
-              done
-            fi
-          fi
+          cargo xtask static
+          cargo deny --locked check
+          cargo audit
       - name: Run clippy
         run: |
           set -euo pipefail
           mapfile -t pkgs < <(tr -s '[:space:]' '\n' <<< "$INPUT_PACKAGES" | sed '/^$/d')
-          args=(clippy)
+          args=(clippy --locked)
           for p in "${pkgs[@]}"; do
             [[ "$p" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "invalid package name: $p" >&2; exit 1; }
             args+=(-p "$p")
@@ -139,8 +89,6 @@ jobs:
           cargo "${args[@]}"
 
   build:
-    needs: detect
-    if: needs.detect.outputs.has_cargo == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:
@@ -203,33 +151,26 @@ jobs:
           mkdir -p "$RUNNER_TEMP/xdg"
           chmod 700 "$RUNNER_TEMP/xdg"
           echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
-      - name: Build test archive
+      - name: Build test archive and run build-host tests
         if: steps.plan.outputs.run_shards == 'true'
         run: |
           set -euo pipefail
-          args=(nextest archive --workspace)
-          if [[ -f .config/nextest.toml ]] && grep -qE '^\[profile\.ci\]' .config/nextest.toml; then
-            args+=(--profile ci)
-          fi
-          args+=(--archive-file nextest-archive.tar.zst)
-          cargo "${args[@]}"
+          cargo nextest archive --locked --workspace --profile ci --archive-file nextest-archive.tar.zst
+          cargo nextest run --locked --workspace --profile ci -E "$BUILD_HOST_TESTS"
       - name: Run targeted or single-shard tests inline
         if: steps.plan.outputs.run_shards != 'true'
         run: |
           set -euo pipefail
           mapfile -t pkgs < <(tr -s '[:space:]' '\n' <<< "$INPUT_PACKAGES" | sed '/^$/d')
-          args=(nextest run)
+          args=(nextest run --locked)
           for p in "${pkgs[@]}"; do args+=(-p "$p"); done
           if (( ${#pkgs[@]} == 0 )); then args+=(--workspace); fi
-          if [[ -f .config/nextest.toml ]] && grep -qE '^\[profile\.ci\]' .config/nextest.toml; then
-            args+=(--profile ci)
-          fi
-          args+=(--no-tests=pass)
+          args+=(--profile ci --no-tests=pass)
           cargo "${args[@]}"
       # Doc tests are not part of a nextest archive. Targeted runs skip them.
       - name: Run doc tests
         if: steps.plan.outputs.full_workspace == 'true'
-        run: cargo test --workspace --doc
+        run: cargo test --locked --workspace --doc
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.plan.outputs.run_shards == 'true'
         with:
@@ -247,8 +188,8 @@ jobs:
           overwrite: true
 
   test:
-    needs: [detect, build]
-    if: needs.detect.outputs.has_cargo == 'true' && needs.build.outputs.run_shards == 'true'
+    needs: [build]
+    if: needs.build.outputs.run_shards == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -276,17 +217,21 @@ jobs:
           mkdir -p "$RUNNER_TEMP/xdg"
           chmod 700 "$RUNNER_TEMP/xdg"
           echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+      # Archive binaries were built with --locked; nextest forbids --locked alongside --archive-file.
       - name: Run shard ${{ matrix.shard }} of ${{ needs.build.outputs.shard_count }}
         env:
           SHARD: ${{ matrix.shard }}/${{ needs.build.outputs.shard_count }}
         run: |
           set -euo pipefail
-          args=(nextest run --archive-file nextest-archive.tar.zst --extract-to . --extract-overwrite --workspace-remap .)
-          if [[ -f .config/nextest.toml ]] && grep -qE '^\[profile\.ci\]' .config/nextest.toml; then
-            args+=(--profile ci)
-          fi
-          args+=(--no-tests=pass --partition "hash:$SHARD")
-          cargo "${args[@]}"
+          cargo nextest run \
+            --archive-file nextest-archive.tar.zst \
+            --extract-to . \
+            --extract-overwrite \
+            --workspace-remap . \
+            --profile ci \
+            -E "not ($BUILD_HOST_TESTS)" \
+            --no-tests=pass \
+            --partition "hash:$SHARD"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
