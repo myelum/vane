@@ -211,21 +211,6 @@ impl Panel {
         true
     }
 
-    /// Apply pre-composed `Results` directly for `revision`. Drops any stale older revision.
-    pub fn apply_results(
-        &mut self,
-        revision: Revision,
-        results: Results,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if revision != self.revision {
-            return false;
-        }
-        self.answer_revision = results.answer.as_ref().map(|_| revision);
-        self.apply_composed_results(results, true, cx);
-        true
-    }
-
     /// Move selection by `delta` slots without moving focus away from the text input.
     pub fn step_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         let len = self.results.len();

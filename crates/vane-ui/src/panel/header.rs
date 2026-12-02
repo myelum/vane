@@ -113,6 +113,12 @@ impl Panel {
             .test_support()
     }
 
+    /// Count badge text for `scope` (`"12"`, `"200+"`), or `None` when nothing was searched yet.
+    pub(super) fn scope_count_label(&self, scope: Scope) -> Option<String> {
+        scope_count(&self.found, &self.intent, scope)
+            .map(|(n, more)| format!("{n}{}", if more { "+" } else { "" }))
+    }
+
     fn render_scope_tab(
         &self,
         scope: Scope,
@@ -123,9 +129,8 @@ impl Panel {
     ) -> impl IntoElement + use<> {
         let label = scope_label(scope);
         let count = (!narrow && scope != Scope::All)
-            .then(|| scope_count(&self.found, &self.intent, scope))
-            .flatten()
-            .map(|(n, more)| format!("{n}{}", if more { "+" } else { "" }));
+            .then(|| self.scope_count_label(scope))
+            .flatten();
         let (text, wash, hover, muted) = (
             palette.text,
             palette.amber_wash,

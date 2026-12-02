@@ -58,9 +58,9 @@ pub fn run_search_pump(
             );
         }
         if coordinator.wait_next(COORDINATOR_WAIT_SLICE) && active_ui_revision.0 > 0 {
-            let _ = updater.try_send(PanelUpdate::Results {
+            let _ = updater.try_send(PanelUpdate::Found {
                 revision: active_ui_revision,
-                results: coordinator.results().clone(),
+                found: coordinator.found().clone(),
             });
         }
         if !coordinator.is_settled() {
@@ -99,9 +99,9 @@ fn handle_search_msg(
             coordinator.set_calculator_enabled(toggles.calculator);
             coordinator.resubmit_active();
             if active_ui_revision.0 > 0 {
-                let _ = updater.try_send(PanelUpdate::Results {
+                let _ = updater.try_send(PanelUpdate::Found {
                     revision: *active_ui_revision,
-                    results: coordinator.results().clone(),
+                    found: coordinator.found().clone(),
                 });
             }
         }

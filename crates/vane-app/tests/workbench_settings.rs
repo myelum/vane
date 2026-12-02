@@ -765,11 +765,11 @@ fn resident_composition_searches_and_switches_windows_through_shared_catalog() {
         .expect("send roadmap query");
 
     let win_item = loop {
-        let PanelUpdate::Results { results, .. } = h
+        let PanelUpdate::Found { found, .. } = h
             .recv_panel(|u| {
                 matches!(
                     u,
-                    PanelUpdate::Results {
+                    PanelUpdate::Found {
                         revision: Revision(1),
                         ..
                     }
@@ -779,18 +779,8 @@ fn resident_composition_searches_and_switches_windows_through_shared_catalog() {
         else {
             continue;
         };
-        let has_app = results
-            .groups
-            .iter()
-            .flat_map(|g| g.items.iter())
-            .any(|i| i.kind == Kind::App);
-        let win = results
-            .groups
-            .iter()
-            .flat_map(|g| g.items.iter())
-            .find(|i| i.kind == Kind::Window)
-            .cloned();
-        if has_app && let Some(item) = win {
+        let has_app = !found.apps.is_empty();
+        if has_app && let Some(item) = found.windows.first().cloned() {
             break item;
         }
     };
@@ -858,13 +848,13 @@ fn resident_composition_applies_calculator_off_provider_toggle_live() {
         .expect("send calc query");
     thread::sleep(Duration::from_millis(100));
     while let Ok(upd) = h.upd_rx.try_recv() {
-        if let PanelUpdate::Results {
+        if let PanelUpdate::Found {
             revision: Revision(2),
-            results,
+            found,
         } = upd
         {
             assert!(
-                results.answer.is_none(),
+                found.answer.is_none(),
                 "Calculator Off toggle must suppress calculator answers live"
             );
         }

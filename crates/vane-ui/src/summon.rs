@@ -24,7 +24,7 @@ use gpui_kit::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use vane_core::query::Revision;
-use vane_core::rank::Results;
+use vane_core::rank::Found;
 
 pub use policy::{
     BASE_DPI, FALLBACK_HOTKEY_LABEL, HotkeyAttempt, HotkeyChoice, HotkeyRegistration,
@@ -142,12 +142,15 @@ impl HostCommander {
 /// Non-blocking search/status update delivered from background coordinators to the panel.
 #[derive(Debug, Clone)]
 pub enum PanelUpdate {
-    /// Apply pre-composed search results for `revision` (stale older revisions are dropped).
-    Results {
+    /// Apply the unscoped search rows for `revision` (stale older revisions are dropped).
+    ///
+    /// The panel composes the visible groups for its active scope and derives the scope-tab
+    /// counters from the same rows, so one update keeps list and counters consistent.
+    Found {
         /// Search revision produced by the coordinator.
         revision: Revision,
-        /// Composed display groups and optional instant answer.
-        results: Results,
+        /// Unscoped ranked rows and optional instant answer.
+        found: Found,
     },
     /// Update the header status pill.
     Status(PanelStatus),
@@ -645,10 +648,10 @@ fn spawn_update_loop(
     .detach();
 }
 
-fn apply_panel_update(panel: &Entity<Panel>, update: PanelUpdate, cx: &mut App) {
+pub(crate) fn apply_panel_update(panel: &Entity<Panel>, update: PanelUpdate, cx: &mut App) {
     panel.update(cx, |panel, cx| match update {
-        PanelUpdate::Results { revision, results } => {
-            let _ = panel.apply_results(revision, results, cx);
+        PanelUpdate::Found { revision, found } => {
+            let _ = panel.apply_found(revision, found, cx);
         }
         PanelUpdate::Status(status) => panel.set_status(status, cx),
         PanelUpdate::Notice(notice) => panel.show_notice(notice, cx),

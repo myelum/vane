@@ -14,12 +14,13 @@ use gpui_kit::{
 use vane_core::instant::evaluate_live;
 use vane_core::query::{Command, Revision, Scope, TargetId, WindowId, WindowTarget};
 use vane_core::rank::{
-    Candidate, Kind, Launch, MatchRange, SOURCE_CAP, Section, Target, rank_candidates,
+    Candidate, Found, Kind, Launch, MatchRange, SOURCE_CAP, Section, Target, rank_candidates,
 };
 
 use super::list::safe_byte_ranges;
 use super::{Panel, PanelConfig, PanelEvent, PanelStatus, init};
 use crate::l10n;
+use crate::summon::{PanelUpdate, apply_panel_update};
 use crate::theme::{
     Appearance, BackdropPreference, Mode, SystemAccessibility, ThemeChoice, VaneTheme, metrics,
     prepare_theme,
@@ -647,4 +648,49 @@ fn panel_escape_ladder(cx: &mut TestAppContext) {
     ];
     let safe = safe_byte_ranges(unicode, &ranges);
     assert_eq!(safe, vec![0..5, 6..12]);
+}
+
+/// Deliver `found` to the panel through the same `PanelUpdate` path the resident pump uses.
+fn deliver_results(app: &Harness, rev: Revision, found: &Found, cx: &mut TestAppContext) {
+    let panel = app.panel.clone();
+    let update = PanelUpdate::Found {
+        revision: rev,
+        found: found.clone(),
+    };
+    cx.update(|cx| apply_panel_update(&panel, update, cx));
+    app.settle(cx);
+}
+
+#[gpui_kit::test]
+fn scope_tab_counts_populate_and_update_as_results_arrive(cx: &mut TestAppContext) {
+    let app = open_panel(cx, ThemeChoice::Dark, metrics::WIDTH, metrics::HEIGHT);
+    app.type_text("notes", cx);
+    let rev = app.revision(cx);
+
+    let all = sample_candidates();
+    let early = rank_candidates("notes", &all[..1], &[], SOURCE_CAP);
+    let full = rank_candidates("notes", &all, &[], SOURCE_CAP);
+    let early_files = early.folders.len() + early.files.len();
+    let full_files = full.folders.len() + full.files.len();
+    assert!(
+        early.apps.len() == 1 && early_files == 0,
+        "fixture: first batch carries only an app"
+    );
+    assert!(
+        full_files > 0 && !full.windows.is_empty() && !full.actions.is_empty(),
+        "fixture: full batch carries files, windows and actions"
+    );
+
+    deliver_results(&app, rev, &early, cx);
+    let mut label = |scope| app.read(cx, |panel, _| panel.scope_count_label(scope));
+    assert_eq!(label(Scope::Apps).as_deref(), Some("1"));
+    assert_eq!(label(Scope::Files).as_deref(), Some("0"));
+
+    deliver_results(&app, rev, &full, cx);
+    let mut label = |scope| app.read(cx, |panel, _| panel.scope_count_label(scope));
+    assert_eq!(label(Scope::Apps), Some(full.apps.len().to_string()));
+    assert_eq!(label(Scope::Files), Some(full_files.to_string()));
+    assert_eq!(label(Scope::Windows), Some(full.windows.len().to_string()));
+    assert_eq!(label(Scope::Actions), Some(full.actions.len().to_string()));
+    assert_ne!(label(Scope::Files).as_deref(), Some("0"));
 }
