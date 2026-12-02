@@ -1,7 +1,7 @@
 name: windows-quick
 
-# Windows CI pipeline: fmt --check, Windows-safe xtask static (size), locked clippy, doc tests,
-# and a build-once locked nextest archive with parallel test shards. Linux owns deny/audit/taplo/typos.
+# Windows CI pipeline: fmt --check, Windows-safe xtask static (size, layers, tokens, l10n, panic, paths),
+# locked clippy, doc tests, and a build-once locked nextest archive with parallel test shards. Linux owns deny/audit/taplo/typos.
 # A manual run with `build_bin` also uploads those locked binaries as vm-bin-<sha> for VM verification.
 on:
   push:
@@ -48,7 +48,7 @@ env:
   BUILD_HOST_TESTS: "package(xtask) | (package(vane-ui) & test(default_assets_exposes_bundled_icons))"
 
 jobs:
-  # Windows gate: fmt --check, Windows-safe xtask static (size), and locked clippy.
+  # Windows gate: fmt --check, Windows-safe xtask static (size, layers, tokens, l10n, panic, paths), and locked clippy.
   # Linux CI owns cargo-deny, cargo-audit, taplo, and typos.
   clippy:
     runs-on: windows-latest
@@ -81,7 +81,7 @@ jobs:
         with:
           shared-key: win-clippy
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Run Windows-safe static checks (fmt + size)
+      - name: Run Windows-safe static checks (fmt + policy)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'

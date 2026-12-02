@@ -1,7 +1,7 @@
 name: linux-quick
 
-# Linux CI pipeline: locked static checks (fmt, taplo, typos, size, deny, audit), locked clippy,
-# doc tests, and a build-once locked nextest archive with parallel test shards.
+# Linux CI pipeline: locked static checks (fmt, taplo, typos, size, layers, tokens, l10n, panic, paths, deny, audit),
+# locked clippy, doc tests, and a build-once locked nextest archive with parallel test shards.
 on:
   push:
     branches: [main]
@@ -68,7 +68,7 @@ jobs:
       - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
         with:
           tool: taplo@0.10.0,typos@1.51.1,cargo-deny@0.20.2,cargo-audit@0.22.2
-      # Linux owns fmt, taplo, typos, size (via locked xtask static), cargo-deny, and cargo-audit.
+      # Linux owns fmt, taplo, typos, policy checks (via locked xtask static), cargo-deny, and cargo-audit.
       - name: Run static and supply-chain checks
         run: |
           set -euo pipefail

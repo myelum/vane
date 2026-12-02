@@ -1,17 +1,27 @@
 //! Workspace automation tasks for Vane.
 //!
-//! Exposes `static` (fast static checks), `gate` (full quality gate), and `size`
-//! (non-test Rust line limit checker) with host-aware `--windows` scoping.
+//! Exposes `static` (fast static and policy checks), `gate` (full quality gate),
+//! and individual policy commands (`size`, `layers`, `tokens`, `l10n`, `panic`,
+//! `paths`) with host-aware `--windows` scoping.
 
+mod l10n;
+mod layers;
+mod panic;
+mod paths;
 mod runner;
+mod rust_scan;
 mod size;
+mod tokens;
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use runner::{PlatformScope, gate_steps, run_size_step, run_steps, static_steps};
+use runner::{
+    PlatformScope, gate_steps, run_l10n_step, run_layers_step, run_panic_step, run_paths_step,
+    run_size_step, run_steps, run_tokens_step, static_steps,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Task {
@@ -19,6 +29,11 @@ enum Task {
     Static(PlatformScope),
     Gate(PlatformScope),
     Size,
+    Layers,
+    Tokens,
+    L10n,
+    Panic,
+    Paths,
 }
 
 fn parse_task<I, S>(args: I, default_scope: PlatformScope) -> Result<Task, String>
@@ -44,6 +59,26 @@ where
         "size" => {
             reject_extra_args(&rest)?;
             Ok(Task::Size)
+        }
+        "layers" => {
+            reject_extra_args(&rest)?;
+            Ok(Task::Layers)
+        }
+        "tokens" => {
+            reject_extra_args(&rest)?;
+            Ok(Task::Tokens)
+        }
+        "l10n" => {
+            reject_extra_args(&rest)?;
+            Ok(Task::L10n)
+        }
+        "panic" => {
+            reject_extra_args(&rest)?;
+            Ok(Task::Panic)
+        }
+        "paths" => {
+            reject_extra_args(&rest)?;
+            Ok(Task::Paths)
         }
         other => Err(format!("unknown xtask command: {other}")),
     }
@@ -111,9 +146,14 @@ fn print_help<W: Write>(out: &mut W) {
         "Usage: cargo xtask <COMMAND> [OPTIONS]\n\
          \n\
          Commands:\n  \
-         static [--windows]  Run fast static checks (fmt, taplo, typos, size)\n  \
+         static [--windows]  Run fast static checks (fmt, taplo, typos, size, layers, tokens, l10n, panic, paths)\n  \
          gate [--windows]    Run full workspace quality gate (static + clippy, deny, audit, nextest, doc-tests)\n  \
          size                Check non-test Rust file size limits\n  \
+         layers              Check crate dependency and import layer boundaries\n  \
+         tokens              Check UI source files for hardcoded color literals\n  \
+         l10n                Check Fluent .ftl syntax and locale key parity\n  \
+         panic               Check workspace crates for production unwrap/expect/panic calls\n  \
+         paths               Check repository hygiene and forbidden strings/decision IDs\n  \
          help                Show this help message\n\
          \n\
          Options:\n  \
@@ -160,6 +200,11 @@ where
             run_steps("gate", &root, &steps, &mut out, &mut err)
         }
         Task::Size => run_size_step(&root, &mut out, &mut err),
+        Task::Layers => run_layers_step(&root, &mut out, &mut err),
+        Task::Tokens => run_tokens_step(&root, &mut out, &mut err),
+        Task::L10n => run_l10n_step(&root, &mut out, &mut err),
+        Task::Panic => run_panic_step(&root, &mut out, &mut err),
+        Task::Paths => run_paths_step(&root, &mut out, &mut err),
     };
 
     match result {

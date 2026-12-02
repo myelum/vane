@@ -5,7 +5,12 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
+use crate::l10n;
+use crate::layers;
+use crate::panic as panic_check;
+use crate::paths;
 use crate::size::{self, AIM_LIMIT};
+use crate::tokens;
 
 /// Selects which platform-specific checks run for a task invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +53,16 @@ pub enum Step {
     },
     /// In-process Rust product code size check (`size-exceptions.toml`).
     Size,
+    /// In-process crate dependency and import layer boundary check.
+    Layers,
+    /// In-process UI semantic color token check.
+    Tokens,
+    /// In-process Fluent `.ftl` syntax and locale parity check.
+    L10n,
+    /// In-process production `unwrap`/`expect`/`panic` check.
+    Panic,
+    /// In-process repo hygiene and forbidden path/decision-ID check.
+    Paths,
 }
 
 impl Step {
@@ -57,13 +72,16 @@ impl Step {
         match self {
             Self::External { name, .. } => name,
             Self::Size => "size",
+            Self::Layers => "layers",
+            Self::Tokens => "tokens",
+            Self::L10n => "l10n",
+            Self::Panic => "panic",
+            Self::Paths => "paths",
         }
     }
 }
 
 /// Build the ordered list of fast static checks for `scope`.
-///
-/// Future policy checks (`layers`, `tokens`, `l10n`, `paths`) plug in here.
 #[must_use]
 pub fn static_steps(scope: PlatformScope) -> Vec<Step> {
     let mut steps = vec![Step::External {
@@ -86,6 +104,11 @@ pub fn static_steps(scope: PlatformScope) -> Vec<Step> {
     }
 
     steps.push(Step::Size);
+    steps.push(Step::Layers);
+    steps.push(Step::Tokens);
+    steps.push(Step::L10n);
+    steps.push(Step::Panic);
+    steps.push(Step::Paths);
     steps
 }
 
@@ -189,6 +212,141 @@ where
     Ok(())
 }
 
+/// Execute only the in-process crate layer boundary check.
+pub fn run_layers_step<W, E>(workspace_root: &Path, out: &mut W, err: &mut E) -> Result<(), String>
+where
+    W: Write,
+    E: Write,
+{
+    let report = layers::check_workspace(workspace_root)?;
+    if !report.violations.is_empty() {
+        for violation in &report.violations {
+            let _ = writeln!(
+                err,
+                "layer violation: {}:{}: {}",
+                violation.path, violation.line, violation.detail
+            );
+        }
+        return Err(format!(
+            "layers check failed: {} violation(s)",
+            report.violations.len()
+        ));
+    }
+    let _ = writeln!(out, "layers ok ({} files checked)", report.checked_files);
+    Ok(())
+}
+
+/// Execute only the in-process UI semantic color token check.
+pub fn run_tokens_step<W, E>(workspace_root: &Path, out: &mut W, err: &mut E) -> Result<(), String>
+where
+    W: Write,
+    E: Write,
+{
+    let report = tokens::check_workspace(workspace_root)?;
+    if !report.violations.is_empty() {
+        for violation in &report.violations {
+            let _ = writeln!(
+                err,
+                "token violation: {}:{}: hardcoded color `{}`",
+                violation.path, violation.line, violation.token
+            );
+        }
+        return Err(format!(
+            "tokens check failed: {} hardcoded color(s)",
+            report.violations.len()
+        ));
+    }
+    let _ = writeln!(out, "tokens ok ({} files checked)", report.checked_files);
+    Ok(())
+}
+
+/// Execute only the in-process Fluent `.ftl` localization check.
+pub fn run_l10n_step<W, E>(workspace_root: &Path, out: &mut W, err: &mut E) -> Result<(), String>
+where
+    W: Write,
+    E: Write,
+{
+    let report = l10n::check_workspace(workspace_root)?;
+    if !report.violations.is_empty() {
+        for violation in &report.violations {
+            match violation.line {
+                Some(line) => {
+                    let _ = writeln!(
+                        err,
+                        "l10n violation: {}:{}: {}",
+                        violation.path, line, violation.detail
+                    );
+                }
+                None => {
+                    let _ = writeln!(
+                        err,
+                        "l10n violation: {}: {}",
+                        violation.path, violation.detail
+                    );
+                }
+            }
+        }
+        return Err(format!(
+            "l10n check failed: {} violation(s)",
+            report.violations.len()
+        ));
+    }
+    let _ = writeln!(
+        out,
+        "l10n ok ({} locale root(s), {} file(s) checked)",
+        report.locale_roots, report.files_checked
+    );
+    Ok(())
+}
+
+/// Execute only the in-process production panic/unwrap check.
+pub fn run_panic_step<W, E>(workspace_root: &Path, out: &mut W, err: &mut E) -> Result<(), String>
+where
+    W: Write,
+    E: Write,
+{
+    let report = panic_check::check_workspace(workspace_root)?;
+    if !report.violations.is_empty() {
+        for violation in &report.violations {
+            let _ = writeln!(
+                err,
+                "panic violation: {}:{}: prohibited `{}` in production code",
+                violation.path, violation.line, violation.construct
+            );
+        }
+        return Err(format!(
+            "panic check failed: {} violation(s)",
+            report.violations.len()
+        ));
+    }
+    let _ = writeln!(out, "panic ok ({} files checked)", report.checked_files);
+    Ok(())
+}
+
+/// Execute only the in-process repository hygiene check.
+pub fn run_paths_step<W, E>(workspace_root: &Path, out: &mut W, err: &mut E) -> Result<(), String>
+where
+    W: Write,
+    E: Write,
+{
+    let report = paths::check_workspace(workspace_root)?;
+    if !report.violations.is_empty() {
+        for violation in &report.violations {
+            let _ = writeln!(
+                err,
+                "paths violation: {}:{}: forbidden {} `{}`",
+                violation.path, violation.line, violation.rule, violation.matched
+            );
+        }
+        return Err(format!(
+            "paths check failed: {} violation(s)",
+            report.violations.len()
+        ));
+    }
+    let _ = writeln!(out, "paths ok ({} files checked)", report.checked_files);
+    Ok(())
+}
+
 fn run_single_step<W, E>(
     workspace_root: &Path,
     step: &Step,
@@ -201,6 +359,11 @@ where
 {
     match step {
         Step::Size => run_size_step(workspace_root, out, err),
+        Step::Layers => run_layers_step(workspace_root, out, err),
+        Step::Tokens => run_tokens_step(workspace_root, out, err),
+        Step::L10n => run_l10n_step(workspace_root, out, err),
+        Step::Panic => run_panic_step(workspace_root, out, err),
+        Step::Paths => run_paths_step(workspace_root, out, err),
         Step::External {
             name,
             program,
@@ -243,7 +406,49 @@ fn resolve_program(program: Program) -> OsString {
 
 #[cfg(test)]
 mod tests {
-    use super::{PlatformScope, Program, Step, gate_steps, static_steps};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::size::HARD_LIMIT;
+
+    use super::{
+        PlatformScope, Program, Step, gate_steps, run_l10n_step, run_layers_step, run_panic_step,
+        run_paths_step, run_size_step, run_steps, run_tokens_step, static_steps,
+    };
+
+    fn make_temp_workspace(label: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "vane-runner-{label}-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(dir.join("crates/vane-core/src")).expect("create core src");
+        fs::create_dir_all(dir.join("crates/vane-ui/src")).expect("create ui src");
+        fs::create_dir_all(dir.join("crates/vane-app/src")).expect("create app src");
+        fs::write(
+            dir.join("crates/vane-core/Cargo.toml"),
+            "[package]\nname = \"vane-core\"\n",
+        )
+        .expect("core toml");
+        fs::write(
+            dir.join("crates/vane-ui/Cargo.toml"),
+            "[package]\nname = \"vane-ui\"\n[dependencies]\ngpui-kit = \"=0.9.1\"\nvane-core = { path = \"../vane-core\" }\n",
+        )
+        .expect("ui toml");
+        fs::write(
+            dir.join("crates/vane-app/Cargo.toml"),
+            "[package]\nname = \"vane-app\"\n[dependencies]\nvane-core = { path = \"../vane-core\" }\nvane-ui = { path = \"../vane-ui\" }\n",
+        )
+        .expect("app toml");
+        fs::write(dir.join("crates/vane-core/src/lib.rs"), "pub fn ok() {}\n").expect("core lib");
+        fs::write(dir.join("crates/vane-ui/src/lib.rs"), "pub fn ui() {}\n").expect("ui lib");
+        fs::write(dir.join("crates/vane-app/src/main.rs"), "fn main() {}\n").expect("app main");
+        dir
+    }
 
     #[test]
     fn full_static_and_gate_step_names_match_contract() {
@@ -251,7 +456,12 @@ mod tests {
             .iter()
             .map(Step::name)
             .collect();
-        assert_eq!(static_names, vec!["fmt", "taplo", "typos", "size"]);
+        assert_eq!(
+            static_names,
+            vec![
+                "fmt", "taplo", "typos", "size", "layers", "tokens", "l10n", "panic", "paths"
+            ]
+        );
 
         let gate_names: Vec<&str> = gate_steps(PlatformScope::Full)
             .iter()
@@ -264,6 +474,11 @@ mod tests {
                 "taplo",
                 "typos",
                 "size",
+                "layers",
+                "tokens",
+                "l10n",
+                "panic",
+                "paths",
                 "clippy",
                 "deny",
                 "audit",
@@ -279,7 +494,10 @@ mod tests {
             .iter()
             .map(Step::name)
             .collect();
-        assert_eq!(static_names, vec!["fmt", "size"]);
+        assert_eq!(
+            static_names,
+            vec!["fmt", "size", "layers", "tokens", "l10n", "panic", "paths"]
+        );
 
         let gate_names: Vec<&str> = gate_steps(PlatformScope::Windows)
             .iter()
@@ -287,7 +505,18 @@ mod tests {
             .collect();
         assert_eq!(
             gate_names,
-            vec!["fmt", "size", "clippy", "nextest", "doc-tests"]
+            vec![
+                "fmt",
+                "size",
+                "layers",
+                "tokens",
+                "l10n",
+                "panic",
+                "paths",
+                "clippy",
+                "nextest",
+                "doc-tests",
+            ]
         );
     }
 
@@ -314,5 +543,149 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn assert_bad_policy_fixtures_fail(dir: &Path) {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        // 1. Oversized file -> Err
+        let mut big = String::new();
+        for i in 0..=HARD_LIMIT {
+            big.push_str(&format!("pub const N_{i}: usize = {i};\n"));
+        }
+        fs::write(dir.join("crates/vane-core/src/big.rs"), &big).expect("write big.rs");
+        assert!(
+            run_size_step(dir, &mut out, &mut err).is_err(),
+            "oversized file must fail"
+        );
+        fs::remove_file(dir.join("crates/vane-core/src/big.rs")).expect("rm big.rs");
+
+        // 2. Layer violation -> Err
+        fs::write(
+            dir.join("crates/vane-core/src/lib.rs"),
+            "use std::fs;\npub fn bad() { let _ = fs::read(\"a\"); }\n",
+        )
+        .expect("write bad layer");
+        assert!(
+            run_layers_step(dir, &mut out, &mut err).is_err(),
+            "core OS import must fail"
+        );
+        fs::write(dir.join("crates/vane-core/src/lib.rs"), "pub fn ok() {}\n")
+            .expect("restore core");
+
+        // 3. Hardcoded UI color token -> Err
+        fs::write(
+            dir.join("crates/vane-ui/src/lib.rs"),
+            "pub fn ui() { let _ = rgb(0x112233); }\n",
+        )
+        .expect("write bad token");
+        assert!(
+            run_tokens_step(dir, &mut out, &mut err).is_err(),
+            "hardcoded rgb must fail"
+        );
+        fs::write(dir.join("crates/vane-ui/src/lib.rs"), "pub fn ui() {}\n").expect("restore ui");
+    }
+
+    fn assert_bad_l10n_panic_paths_fixtures_fail(dir: &Path) {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        // 4. Mismatched / invalid Fluent .ftl key -> Err
+        fs::create_dir_all(dir.join("crates/vane-ui/locales/en-US")).expect("en-US");
+        fs::create_dir_all(dir.join("crates/vane-ui/locales/ro-RO")).expect("ro-RO");
+        fs::write(
+            dir.join("crates/vane-ui/locales/en-US/main.ftl"),
+            "greeting = Hello\n",
+        )
+        .expect("write en-US");
+        fs::write(
+            dir.join("crates/vane-ui/locales/ro-RO/main.ftl"),
+            "other-key = Salut\n",
+        )
+        .expect("write ro-RO");
+        assert!(
+            run_l10n_step(dir, &mut out, &mut err).is_err(),
+            "mismatched ftl keys must fail"
+        );
+        fs::write(
+            dir.join("crates/vane-ui/locales/ro-RO/main.ftl"),
+            "greeting = Salut\n",
+        )
+        .expect("fix ro-RO");
+
+        // 5. Production unwrap/expect/panic -> Err
+        fs::write(
+            dir.join("crates/vane-core/src/lib.rs"),
+            "pub fn bad() { let _ = Some(1).unwrap(); }\n",
+        )
+        .expect("write bad unwrap");
+        assert!(
+            run_panic_step(dir, &mut out, &mut err).is_err(),
+            "production unwrap must fail"
+        );
+        fs::write(dir.join("crates/vane-core/src/lib.rs"), "pub fn ok() {}\n")
+            .expect("restore core");
+
+        // 6. Forbidden path / token / decision ID -> Err
+        fs::write(
+            dir.join("crates/vane-core/src/lib.rs"),
+            "// Decision D136a from sidewise\npub fn ok() {}\n",
+        )
+        .expect("write bad paths");
+        assert!(
+            run_paths_step(dir, &mut out, &mut err).is_err(),
+            "forbidden token/id must fail"
+        );
+        fs::write(dir.join("crates/vane-core/src/lib.rs"), "pub fn ok() {}\n")
+            .expect("restore core");
+    }
+
+    #[test]
+    fn policy_steps_fail_red_on_invalid_fixtures_and_pass_green_on_clean_tree() {
+        let dir = make_temp_workspace("policy-fixtures");
+        assert_bad_policy_fixtures_fail(&dir);
+        assert_bad_l10n_panic_paths_fixtures_fail(&dir);
+
+        let policy_steps = [
+            Step::Size,
+            Step::Layers,
+            Step::Tokens,
+            Step::L10n,
+            Step::Panic,
+            Step::Paths,
+        ];
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let res = run_steps("policy", &dir, &policy_steps, &mut out, &mut err);
+        assert!(
+            res.is_ok(),
+            "clean fixture workspace must pass all policy steps, err: {:?}",
+            String::from_utf8_lossy(&err)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_workspace_passes_all_in_process_policy_steps() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask parent is workspace root");
+        let policy_steps = [
+            Step::Size,
+            Step::Layers,
+            Step::Tokens,
+            Step::L10n,
+            Step::Panic,
+            Step::Paths,
+        ];
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let res = run_steps("policy", workspace_root, &policy_steps, &mut out, &mut err);
+        assert!(
+            res.is_ok(),
+            "real workspace must pass all policy steps, stderr:\n{}",
+            String::from_utf8_lossy(&err)
+        );
     }
 }
