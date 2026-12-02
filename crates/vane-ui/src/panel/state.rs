@@ -110,6 +110,7 @@ impl Panel {
 
     /// Invalidate in-flight preview work and release all held preview buffers immediately on hide.
     pub fn on_hide(&mut self, cx: &mut Context<Self>) {
+        self.drawer = None;
         self.preview_open_narrow = false;
         self.preview_data = None;
         self.preview_target = None;
@@ -203,7 +204,9 @@ impl Panel {
         }
         self.found.answer = answer;
         self.answer_revision = self.found.answer.as_ref().map(|_| revision);
-        self.recompose(true, cx);
+        let keep_target =
+            !(self.found.answer.is_some() && matches!(self.intent, Intent::Calculate { .. }));
+        self.recompose(keep_target, cx);
         true
     }
 
@@ -272,6 +275,7 @@ impl Panel {
         let next_intent = parse(&raw, self.scope);
         let key_changed = QueryKey::of(&next_intent) != QueryKey::of(&self.intent);
         self.intent = next_intent;
+        self.drawer = None;
         self.status_notice = None;
         self.sync_placeholder(window, cx);
 
@@ -296,36 +300,14 @@ impl Panel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(slot) = self.results.slot(self.selected_slot) else {
-            return;
-        };
-        match slot {
-            Slot::Answer(answer) => {
-                // Hard safety invariant: a superseded answer from an older revision MUST NEVER be copied.
-                if self.answer_revision != Some(self.revision) {
-                    return;
-                }
-                let text = answer.copy.clone();
-                self.emit_answer_copy(self.revision, text, cx);
-            }
-            Slot::Item(item) => {
-                let id = item.id.clone();
-                let target = item.target.clone();
-                if let Some(sink) = &self.on_activate {
-                    sink(self.revision, &id, &target, secondary);
-                }
-                cx.emit(PanelEvent::ActivateItem {
-                    revision: self.revision,
-                    id,
-                    target,
-                    secondary,
-                });
-                self.focus_input(window, cx);
-            }
-        }
+        self.dispatch_primary_or_secondary(secondary, window, cx);
     }
 
     pub(super) fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_drawer_open() {
+            self.close_drawer(window, cx);
+            return;
+        }
         if self.preview_open_narrow {
             self.preview_open_narrow = false;
             self.focus_input(window, cx);
@@ -358,7 +340,12 @@ impl Panel {
         self.focus_input(window, cx);
     }
 
-    fn emit_answer_copy(&mut self, revision: Revision, text: String, cx: &mut Context<Self>) {
+    pub(super) fn emit_answer_copy(
+        &mut self,
+        revision: Revision,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
         if let Some(sink) = &self.on_copy_answer {
             sink(revision, &text);
@@ -403,6 +390,7 @@ impl Panel {
         if let Some(entry_ix) = entry_index_for_slot(&self.entries, clamped) {
             self.list_state.scroll_to_reveal_item(entry_ix);
         }
+        self.reconcile_drawer_with_selection();
         self.sync_preview_for_selection();
         cx.notify();
     }

@@ -3,6 +3,8 @@
 //! Coordinates the search header, scope strip, virtualized grouped result list,
 //! instant answer card, keyboard navigation, and Deep Water light/dark theming.
 
+mod drawer;
+mod drawer_state;
 mod header;
 mod instant;
 mod keys;
@@ -11,6 +13,9 @@ pub mod preview;
 mod preview_model;
 mod state;
 
+#[cfg(test)]
+#[path = "drawer_tests.rs"]
+mod actions_drawer;
 #[cfg(test)]
 #[path = "preview_tests.rs"]
 mod preview_pane;
@@ -26,6 +31,7 @@ use gpui_kit::{
     AnyElement, Context, Entity, EventEmitter, ListAlignment, ListState, MouseButton, Subscription,
     TestSupportExt, Window, div, px, relative,
 };
+use vane_core::actions::ActionRequest;
 use vane_core::query::{Intent, Revision, Scope, TargetId};
 use vane_core::rank::{Found, Results, Target};
 
@@ -36,8 +42,11 @@ pub use preview::{
 };
 
 #[cfg(test)]
+pub(crate) use drawer::action_icon;
+#[cfg(test)]
 pub(crate) use list::command_icon;
 
+use drawer_state::DrawerState;
 use list::ListEntry;
 use state::placeholder_for_scope;
 
@@ -51,6 +60,9 @@ pub type CopyAnswerCallback = Arc<dyn Fn(Revision, &str) + Send + Sync>;
 
 /// Callback invoked when the user activates a ranked result row.
 pub type ActivateItemCallback = Arc<dyn Fn(Revision, &TargetId, &Target, bool) + Send + Sync>;
+
+/// Shared callback invoked when the user dispatches any typed action via Enter, shortcut, or drawer.
+pub type ActionCallback = Arc<dyn Fn(&ActionRequest) + Send + Sync>;
 
 /// Callback invoked whenever selection changes or the panel hides and needs preview work updated.
 pub type PreviewRequestCallback = Arc<dyn Fn(PreviewRequest) + Send + Sync>;
@@ -90,6 +102,8 @@ pub struct PanelConfig {
     pub on_copy_answer: Option<CopyAnswerCallback>,
     /// Optional sink triggered when a result row is activated.
     pub on_activate: Option<ActivateItemCallback>,
+    /// Optional shared sink triggered for every typed Enter, shortcut, or drawer action.
+    pub on_action: Option<ActionCallback>,
     /// Optional sink triggered when selection changes or the panel hides for async preview loads.
     pub on_preview_request: Option<PreviewRequestCallback>,
 }
@@ -126,6 +140,8 @@ pub enum PanelEvent {
         /// `true` for Shift+Enter / secondary activation.
         secondary: bool,
     },
+    /// User dispatched a typed action via Enter, direct shortcut, or the action drawer.
+    Action(ActionRequest),
     /// User pressed Escape on an already empty All-scope panel.
     Dismiss,
 }
@@ -146,6 +162,7 @@ pub struct Panel {
     entries: Vec<ListEntry>,
     selected_slot: usize,
     selected_target: Option<TargetId>,
+    drawer: Option<DrawerState>,
     preview_revision: Revision,
     preview_target: Option<TargetId>,
     preview_data: Option<PreviewData>,
@@ -154,6 +171,7 @@ pub struct Panel {
     on_query: Option<QueryCallback>,
     on_copy_answer: Option<CopyAnswerCallback>,
     on_activate: Option<ActivateItemCallback>,
+    on_action: Option<ActionCallback>,
     on_preview_request: Option<PreviewRequestCallback>,
     _subscriptions: Vec<Subscription>,
 }
@@ -190,6 +208,7 @@ impl Panel {
             entries: Vec::new(),
             selected_slot: 0,
             selected_target: None,
+            drawer: None,
             preview_revision: Revision(0),
             preview_target: None,
             preview_data: None,
@@ -198,6 +217,7 @@ impl Panel {
             on_query: config.on_query,
             on_copy_answer: config.on_copy_answer,
             on_activate: config.on_activate,
+            on_action: config.on_action,
             on_preview_request: config.on_preview_request,
             _subscriptions: subscriptions,
         };
@@ -216,6 +236,7 @@ impl Panel {
     /// Resets any leftover query/scope, bumps the summon animation counter, and focuses the input.
     pub fn prepare_summon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.summon_seq = self.summon_seq.wrapping_add(1);
+        self.drawer = None;
         self.preview_open_narrow = false;
         let has_query = !self.input.read(cx).value().is_empty();
         if has_query || self.scope != Scope::All {
@@ -382,6 +403,7 @@ impl Render for Panel {
             .child(self.render_scope_strip(narrow, cx))
             .child(self.render_body(narrow, compact_split, reduce_motion, cx))
             .child(self.render_footer(narrow, compact_split, cx))
+            .children(self.render_drawer_overlay(narrow, reduce_motion, cx))
             .child(
                 div()
                     .absolute()

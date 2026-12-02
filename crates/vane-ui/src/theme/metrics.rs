@@ -30,6 +30,10 @@ pub const LIST_PADDING: Pixels = px(6.0);
 pub const ICON_TILE: Pixels = px(28.0);
 /// Preview title icon tile square size.
 pub const PREVIEW_ICON_TILE: Pixels = px(32.0);
+/// Action drawer overlay width on desktop layouts.
+pub const DRAWER_WIDTH: Pixels = px(256.0);
+/// Standard action drawer row height.
+pub const DRAWER_ROW: Pixels = px(32.0);
 /// Overdraw buffer for the virtualized result list.
 pub const LIST_OVERDRAW: Pixels = px(240.0);
 

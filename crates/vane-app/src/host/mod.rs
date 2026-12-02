@@ -14,8 +14,11 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use vane_core::query::{Intent, Revision, Scope};
-use vane_ui::panel::{PanelStatus, PreviewRequest, PreviewRequestCallback, QueryCallback};
+use vane_core::actions::ActionRequest;
+use vane_core::query::{Command, Intent, Revision, Scope};
+use vane_ui::panel::{
+    ActionCallback, PanelStatus, PreviewRequest, PreviewRequestCallback, QueryCallback,
+};
 #[cfg(not(windows))]
 use vane_ui::summon::{FocusOutcome, MonitorWorkArea, NativeWindowHandle, RectPx};
 use vane_ui::summon::{
@@ -25,10 +28,12 @@ use vane_ui::summon::{
 use vane_ui::theme::SystemAccessibility;
 use vane_ui::theme::{Appearance, BackdropPreference, ThemeChoice};
 
+use crate::dispatch::{ActionDispatcher, DispatchOutcome};
 use crate::local::roots::SystemPlaceholderDetector;
 use crate::preview::PreviewLoader;
 use crate::search::{SearchCoordinator, SearchPatch, SearchProvider};
 
+const ACTION_CHANNEL_CAPACITY: usize = 16;
 const QUERY_CHANNEL_CAPACITY: usize = 16;
 const PREVIEW_CHANNEL_CAPACITY: usize = 16;
 const TELEMETRY_CHANNEL_CAPACITY: usize = 64;
@@ -88,6 +93,11 @@ pub fn launch_resident(options: ResidentOptions) {
         let _ = preview_tx.try_send(request);
     });
 
+    let (action_tx, action_rx) = mpsc::sync_channel::<ActionRequest>(ACTION_CHANNEL_CAPACITY);
+    let on_action: ActionCallback = Arc::new(move |request| {
+        let _ = action_tx.try_send(request.clone());
+    });
+
     let config = ResidentConfig {
         host,
         appearance,
@@ -95,8 +105,10 @@ pub fn launch_resident(options: ResidentOptions) {
         on_query: Some(on_query),
         on_copy_answer: None,
         on_activate: None,
+        on_action: Some(on_action),
         on_preview_request: Some(on_preview_request),
         on_ready: Some(Box::new(move |commander, updater, _handle| {
+            start_dispatch_pump(action_rx, commander.clone(), updater.clone());
             start_preview_pump(preview_rx, updater.clone());
             start_search_pump(query_rx, updater);
             start_platform_listeners(commander);
@@ -191,6 +203,45 @@ struct IdleProvider;
 
 impl SearchProvider for IdleProvider {
     fn search(&self, _intent: &Intent, _cancel: &AtomicBool, _emit: &mut dyn FnMut(SearchPatch)) {}
+}
+
+fn start_dispatch_pump(
+    rx: mpsc::Receiver<ActionRequest>,
+    commander: HostCommander,
+    updater: PanelUpdater,
+) {
+    let builder = thread::Builder::new().name("vane-dispatch".to_owned());
+    let spawned = builder.spawn(move || run_dispatch_pump(rx, commander, updater));
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "could not spawn action dispatch thread");
+    }
+}
+
+fn run_dispatch_pump(
+    rx: mpsc::Receiver<ActionRequest>,
+    commander: HostCommander,
+    updater: PanelUpdater,
+) {
+    let dispatcher = ActionDispatcher::system(None);
+    while let Ok(request) = rx.recv() {
+        match dispatcher.dispatch(&request) {
+            Ok(DispatchOutcome::Dismiss) => {
+                let _ = commander.try_send(vane_ui::summon::HostCommand::Dismiss);
+            }
+            Ok(DispatchOutcome::Copied { notice_l10n_key }) => {
+                let _ = updater.try_send(PanelUpdate::Notice(vane_ui::l10n::text(notice_l10n_key)));
+            }
+            Ok(DispatchOutcome::Command(Command::Quit)) => {
+                let _ = commander.try_send(vane_ui::summon::HostCommand::Quit);
+            }
+            Ok(DispatchOutcome::Command(_)) => {
+                let _ = commander.try_send(vane_ui::summon::HostCommand::Dismiss);
+            }
+            Err(error) => {
+                tracing::warn!(%error, action = ?request.action, "action dispatch failed");
+            }
+        }
+    }
 }
 
 fn start_preview_pump(rx: mpsc::Receiver<PreviewRequest>, updater: PanelUpdater) {

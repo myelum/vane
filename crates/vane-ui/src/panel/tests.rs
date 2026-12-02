@@ -67,6 +67,7 @@ fn open_panel(
                 .expect("activate lock")
                 .push((rev, id.clone(), secondary));
         })),
+        on_action: None,
         on_preview_request: None,
     };
 

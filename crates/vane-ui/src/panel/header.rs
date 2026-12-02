@@ -11,6 +11,7 @@ use gpui_kit::{Context, Div, FontWeight, Hsla, Role, SharedString, TestSupportEx
 use vane_core::query::{Scope, effective_scope};
 use vane_core::rank::count as scope_count;
 
+use super::drawer::render_actions_toggle;
 use super::instant::tabular_numerals;
 use super::{Panel, PanelStatus};
 use crate::l10n;
@@ -181,16 +182,23 @@ impl Panel {
     ) -> impl IntoElement + use<> {
         let palette = VaneTheme::get(cx).palette;
         let has_query = !self.input.read(cx).value().is_empty() || self.scope != Scope::All;
-        let primary_label = if self.is_answer_selected() {
+        let drawer_open = self.is_drawer_open();
+        let primary_label = if drawer_open {
+            l10n::text("hint-enter-run")
+        } else if self.is_answer_selected() {
             l10n::text("hint-enter-copy")
         } else {
             l10n::text("hint-enter-open")
         };
-        let esc_label = if has_query {
+        let esc_label = if drawer_open {
+            l10n::text("hint-escape-close")
+        } else if has_query {
             l10n::text("hint-escape-clear")
         } else {
             l10n::text("hint-escape-hide")
         };
+        let actions_toggle = (!self.results.is_empty())
+            .then(|| render_actions_toggle(drawer_open, narrow, &palette, cx));
         let preview_toggle =
             compact_split.then(|| render_preview_toggle(self.preview_open_narrow, &palette, cx));
 
@@ -243,6 +251,7 @@ impl Panel {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
+                    .children(actions_toggle)
                     .children(preview_toggle)
                     .child(key_hint(&l10n::text("key-esc"), &esc_label, &palette)),
             )

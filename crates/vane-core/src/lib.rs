@@ -2,6 +2,7 @@
 //!
 //! Kept free of UI and operating-system dependencies so domain rules stay fast to test.
 
+pub mod actions;
 pub mod instant;
 pub mod query;
 pub mod rank;

@@ -32,11 +32,12 @@ pub fn bundled_icon_count() -> gpui_kit::Result<usize> {
 mod tests {
     use gpui_kit::AssetSource;
     use gpui_kit::assets::IconName;
+    use vane_core::actions::ActionId;
     use vane_core::query::Command;
     use vane_core::rank::Target;
 
     use super::{bundled_icon_count, default_assets, ui_version_banner};
-    use crate::panel::command_icon;
+    use crate::panel::{action_icon, command_icon};
 
     #[test]
     fn ui_banner_matches_core_version_line() {
@@ -60,6 +61,15 @@ mod tests {
             IconName::Frame,
             IconName::FileText,
             IconName::Play,
+            IconName::Ellipsis,
+            action_icon(ActionId::Open),
+            action_icon(ActionId::Launch),
+            action_icon(ActionId::SwitchWindow),
+            action_icon(ActionId::RunCommand),
+            action_icon(ActionId::RevealInFolder),
+            action_icon(ActionId::CopyPath),
+            action_icon(ActionId::CopyFile),
+            action_icon(ActionId::CopyAnswer),
             command_icon(&Target::Command(Command::LockScreen)),
             command_icon(&Target::Command(Command::SystemSettings)),
             command_icon(&Target::Command(Command::CycleTheme)),

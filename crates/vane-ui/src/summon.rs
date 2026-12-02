@@ -21,8 +21,8 @@ use vane_core::rank::Results;
 
 use crate::l10n;
 use crate::panel::{
-    ActivateItemCallback, CopyAnswerCallback, Panel, PanelConfig, PanelEvent, PanelStatus,
-    PreviewReply, PreviewRequestCallback, QueryCallback,
+    ActionCallback, ActivateItemCallback, CopyAnswerCallback, Panel, PanelConfig, PanelEvent,
+    PanelStatus, PreviewReply, PreviewRequestCallback, QueryCallback,
 };
 use crate::theme::{Appearance, SystemAccessibility, metrics, prepare_theme};
 
@@ -306,6 +306,8 @@ pub struct ResidentConfig {
     pub on_copy_answer: Option<CopyAnswerCallback>,
     /// Optional callback invoked when a ranked result row is activated.
     pub on_activate: Option<ActivateItemCallback>,
+    /// Optional shared callback invoked for every typed Enter, shortcut, or drawer action.
+    pub on_action: Option<ActionCallback>,
     /// Optional callback invoked when selection changes or the panel hides for async preview loads.
     pub on_preview_request: Option<PreviewRequestCallback>,
     /// Optional hook run after the hidden window is created to attach OS hotkeys/workers.
@@ -545,6 +547,7 @@ fn boot_resident(config: ResidentConfig, cx: &mut App) {
         on_query: config.on_query,
         on_copy_answer: config.on_copy_answer,
         on_activate: config.on_activate,
+        on_action: config.on_action,
         on_preview_request: config.on_preview_request,
     };
 
