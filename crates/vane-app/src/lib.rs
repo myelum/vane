@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod host;
 pub mod index;
 pub mod local;
+pub mod preview;
 pub mod resident;
 pub mod search;
 pub mod settings;

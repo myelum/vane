@@ -176,7 +176,8 @@ impl Panel {
     pub(super) fn render_footer(
         &self,
         narrow: bool,
-        cx: &Context<Self>,
+        compact_split: bool,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let palette = VaneTheme::get(cx).palette;
         let has_query = !self.input.read(cx).value().is_empty() || self.scope != Scope::All;
@@ -190,6 +191,8 @@ impl Panel {
         } else {
             l10n::text("hint-escape-hide")
         };
+        let preview_toggle =
+            compact_split.then(|| render_preview_toggle(self.preview_open_narrow, &palette, cx));
 
         let left = match &self.status_notice {
             Some(notice) => div()
@@ -234,9 +237,68 @@ impl Panel {
             .border_t_1()
             .border_color(palette.hairline)
             .child(left)
-            .child(key_hint(&l10n::text("key-esc"), &esc_label, &palette))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .children(preview_toggle)
+                    .child(key_hint(&l10n::text("key-esc"), &esc_label, &palette)),
+            )
             .test_support()
     }
+}
+
+fn render_preview_toggle(
+    open: bool,
+    palette: &Palette,
+    cx: &mut Context<Panel>,
+) -> impl IntoElement + use<> {
+    let hover = palette.hover;
+    let label = if open {
+        l10n::text("preview-hide")
+    } else {
+        l10n::text("preview-show")
+    };
+    div()
+        .id("preview-toggle")
+        .role(Role::Button)
+        .aria_selected(open)
+        .aria_label(SharedString::from(l10n::text("preview-toggle-aria")))
+        .flex_none()
+        .h(px(22.0))
+        .px(px(7.0))
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .rounded(metrics::RADIUS_SM)
+        .border_1()
+        .border_color(if open {
+            palette.amber_line
+        } else {
+            palette.hairline
+        })
+        .bg(if open {
+            palette.amber_wash
+        } else {
+            palette.well
+        })
+        .text_size(metrics::TEXT_TINY)
+        .text_color(if open { palette.text } else { palette.muted })
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.toggle_preview(cx);
+            this.focus_input(window, cx);
+        }))
+        .child(Icon::new(IconName::Eye).size(px(12.0)).text_color(if open {
+            palette.amber
+        } else {
+            palette.muted
+        }))
+        .child(label)
+        .test_support()
 }
 
 fn render_scope_badge(

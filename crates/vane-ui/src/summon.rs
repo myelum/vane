@@ -22,7 +22,7 @@ use vane_core::rank::Results;
 use crate::l10n;
 use crate::panel::{
     ActivateItemCallback, CopyAnswerCallback, Panel, PanelConfig, PanelEvent, PanelStatus,
-    QueryCallback,
+    PreviewReply, PreviewRequestCallback, QueryCallback,
 };
 use crate::theme::{Appearance, SystemAccessibility, metrics, prepare_theme};
 
@@ -272,6 +272,8 @@ pub enum PanelUpdate {
     Status(PanelStatus),
     /// Show a localized status notice in the footer.
     Notice(String),
+    /// Apply an async preview reply if its `(revision, target_id)` still matches selection.
+    Preview(PreviewReply),
 }
 
 /// Cloneable non-blocking sender for delivering [`PanelUpdate`] payloads to the UI thread.
@@ -304,6 +306,8 @@ pub struct ResidentConfig {
     pub on_copy_answer: Option<CopyAnswerCallback>,
     /// Optional callback invoked when a ranked result row is activated.
     pub on_activate: Option<ActivateItemCallback>,
+    /// Optional callback invoked when selection changes or the panel hides for async preview loads.
+    pub on_preview_request: Option<PreviewRequestCallback>,
     /// Optional hook run after the hidden window is created to attach OS hotkeys/workers.
     pub on_ready: Option<ReadyCallback>,
 }
@@ -400,6 +404,7 @@ impl SummonController {
         match command {
             HostCommand::ToggleSummon { received_at } => {
                 if self.visible && self.host.is_visible_and_focused(self.handle) {
+                    panel.update(cx, |panel, cx| panel.on_hide(cx));
                     self.dismiss_immediate();
                 } else {
                     self.summon(received_at, window, panel, cx);
@@ -408,7 +413,10 @@ impl SummonController {
             HostCommand::Summon { received_at } => {
                 self.summon(received_at, window, panel, cx);
             }
-            HostCommand::Dismiss => self.dismiss_immediate(),
+            HostCommand::Dismiss => {
+                panel.update(cx, |panel, cx| panel.on_hide(cx));
+                self.dismiss_immediate();
+            }
             HostCommand::HotkeyStatus(registration) => {
                 self.hotkey_status = Some(registration);
                 if let Some(notice) = hotkey_notice(&registration) {
@@ -537,6 +545,7 @@ fn boot_resident(config: ResidentConfig, cx: &mut App) {
         on_query: config.on_query,
         on_copy_answer: config.on_copy_answer,
         on_activate: config.on_activate,
+        on_preview_request: config.on_preview_request,
     };
 
     let opened = gpui_kit::open_window(options, cx, |window, cx| {
@@ -647,6 +656,9 @@ fn apply_panel_update(panel: &Entity<Panel>, update: PanelUpdate, cx: &mut App) 
         }
         PanelUpdate::Status(status) => panel.set_status(status, cx),
         PanelUpdate::Notice(notice) => panel.show_notice(notice, cx),
+        PanelUpdate::Preview(reply) => {
+            let _ = panel.apply_preview(reply, cx);
+        }
     });
 }
 

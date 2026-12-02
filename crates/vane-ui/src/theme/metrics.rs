@@ -8,6 +8,10 @@ pub const WIDTH: Pixels = px(760.0);
 pub const HEIGHT: Pixels = px(520.0);
 /// Threshold below which the panel switches to compact narrow layout.
 pub const NARROW_THRESHOLD: Pixels = px(480.0);
+/// Threshold below which Precision Split collapses the preview pane behind a toggle.
+pub const SPLIT_THRESHOLD: Pixels = px(640.0);
+/// Width fraction allocated to the left result list in 58:42 Precision Split.
+pub const SPLIT_LIST_RATIO: f32 = 0.58;
 /// Search header height.
 pub const HEADER: Pixels = px(56.0);
 /// Scope strip height.
@@ -24,6 +28,8 @@ pub const ANSWER: Pixels = px(104.0);
 pub const LIST_PADDING: Pixels = px(6.0);
 /// Row icon tile square size.
 pub const ICON_TILE: Pixels = px(28.0);
+/// Preview title icon tile square size.
+pub const PREVIEW_ICON_TILE: Pixels = px(32.0);
 /// Overdraw buffer for the virtualized result list.
 pub const LIST_OVERDRAW: Pixels = px(240.0);
 

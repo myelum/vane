@@ -266,7 +266,7 @@ fn render_row(
             });
         })
         .children(accent_bar)
-        .child(render_icon_tile(item, palette, cx))
+        .child(render_icon_tile(item, metrics::ICON_TILE, palette, cx))
         .child(render_row_text(item, palette))
         .children(show_badge.then(|| {
             div()
@@ -305,11 +305,16 @@ fn render_row_text(item: &Item, palette: &Palette) -> Div {
         )
 }
 
-fn render_icon_tile(item: &Item, palette: &Palette, cx: &App) -> Div {
+pub(super) fn render_icon_tile(
+    item: &Item,
+    tile_size: gpui_kit::Pixels,
+    palette: &Palette,
+    cx: &App,
+) -> Div {
     let mono_font = KitTheme::global(cx).mono_font_family.clone();
     let base = div()
         .flex_none()
-        .size(metrics::ICON_TILE)
+        .size(tile_size)
         .flex()
         .items_center()
         .justify_center()

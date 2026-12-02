@@ -162,14 +162,14 @@ fn answer_alternates_row(answer: &Answer, palette: &Palette) -> Div {
         .child(text)
 }
 
-fn answer_kind_label(kind: AnswerKind) -> String {
+pub(super) fn answer_kind_label(kind: AnswerKind) -> String {
     match kind {
         AnswerKind::Math => l10n::text("answer-kind-math"),
         AnswerKind::Units => l10n::text("answer-kind-units"),
     }
 }
 
-fn alternate_label(kind: AlternateKind) -> String {
+pub(super) fn alternate_label(kind: AlternateKind) -> String {
     match kind {
         AlternateKind::Hex => l10n::text("answer-alt-hex"),
         AlternateKind::Binary => l10n::text("answer-alt-binary"),

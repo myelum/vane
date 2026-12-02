@@ -28,6 +28,7 @@ gpui_kit::actions!(
         ScopeWindows,
         ScopeActions,
         CycleTheme,
+        TogglePreview,
     ]
 );
 
@@ -42,6 +43,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("alt-5", ScopeWindows, context),
         KeyBinding::new("alt-6", ScopeActions, context),
         KeyBinding::new("ctrl-shift-l", CycleTheme, context),
+        KeyBinding::new("ctrl-p", TogglePreview, context),
     ]);
 }
 
@@ -115,5 +117,8 @@ fn attach_scope_and_theme_actions(root: Stateful<Div>, cx: &mut Context<Panel>) 
     }))
     .on_action(cx.listener(|this, _: &CycleTheme, window, cx| {
         this.cycle_theme(window, cx);
+    }))
+    .on_action(cx.listener(|this, _: &TogglePreview, _, cx| {
+        this.toggle_preview(cx);
     }))
 }

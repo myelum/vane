@@ -7,8 +7,13 @@ mod header;
 mod instant;
 mod keys;
 mod list;
+pub mod preview;
+mod preview_model;
 mod state;
 
+#[cfg(test)]
+#[path = "preview_tests.rs"]
+mod preview_pane;
 #[cfg(test)]
 mod tests;
 
@@ -18,13 +23,17 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::theme::Theme as KitTheme;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Context, Entity, EventEmitter, ListAlignment, ListState, MouseButton, Subscription,
-    TestSupportExt, Window, div, px,
+    AnyElement, Context, Entity, EventEmitter, ListAlignment, ListState, MouseButton, Subscription,
+    TestSupportExt, Window, div, px, relative,
 };
 use vane_core::query::{Intent, Revision, Scope, TargetId};
 use vane_core::rank::{Found, Results, Target};
 
 pub use keys::{KEY_CONTEXT, init};
+pub use preview::{
+    PreviewBody, PreviewData, PreviewDetail, PreviewDetailKey, PreviewFolderEntry, PreviewItemKind,
+    PreviewLine, PreviewNotice, PreviewReply, PreviewRequest, PreviewValue,
+};
 
 #[cfg(test)]
 pub(crate) use list::command_icon;
@@ -42,6 +51,9 @@ pub type CopyAnswerCallback = Arc<dyn Fn(Revision, &str) + Send + Sync>;
 
 /// Callback invoked when the user activates a ranked result row.
 pub type ActivateItemCallback = Arc<dyn Fn(Revision, &TargetId, &Target, bool) + Send + Sync>;
+
+/// Callback invoked whenever selection changes or the panel hides and needs preview work updated.
+pub type PreviewRequestCallback = Arc<dyn Fn(PreviewRequest) + Send + Sync>;
 
 /// Connection/index status displayed in the header status pill.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -78,6 +90,8 @@ pub struct PanelConfig {
     pub on_copy_answer: Option<CopyAnswerCallback>,
     /// Optional sink triggered when a result row is activated.
     pub on_activate: Option<ActivateItemCallback>,
+    /// Optional sink triggered when selection changes or the panel hides for async preview loads.
+    pub on_preview_request: Option<PreviewRequestCallback>,
 }
 
 /// Typed events emitted by [`Panel`] for host window integration.
@@ -132,10 +146,15 @@ pub struct Panel {
     entries: Vec<ListEntry>,
     selected_slot: usize,
     selected_target: Option<TargetId>,
+    preview_revision: Revision,
+    preview_target: Option<TargetId>,
+    preview_data: Option<PreviewData>,
+    preview_open_narrow: bool,
     summon_seq: u64,
     on_query: Option<QueryCallback>,
     on_copy_answer: Option<CopyAnswerCallback>,
     on_activate: Option<ActivateItemCallback>,
+    on_preview_request: Option<PreviewRequestCallback>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -171,10 +190,15 @@ impl Panel {
             entries: Vec::new(),
             selected_slot: 0,
             selected_target: None,
+            preview_revision: Revision(0),
+            preview_target: None,
+            preview_data: None,
+            preview_open_narrow: false,
             summon_seq: 0,
             on_query: config.on_query,
             on_copy_answer: config.on_copy_answer,
             on_activate: config.on_activate,
+            on_preview_request: config.on_preview_request,
             _subscriptions: subscriptions,
         };
         panel.apply_appearance(window, cx);
@@ -192,11 +216,13 @@ impl Panel {
     /// Resets any leftover query/scope, bumps the summon animation counter, and focuses the input.
     pub fn prepare_summon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.summon_seq = self.summon_seq.wrapping_add(1);
+        self.preview_open_narrow = false;
         let has_query = !self.input.read(cx).value().is_empty();
         if has_query || self.scope != Scope::All {
             self.scope = Scope::All;
             self.clear_query(window, cx);
         } else {
+            self.sync_preview_for_selection();
             self.focus_input(window, cx);
             cx.notify();
         }
@@ -204,8 +230,9 @@ impl Panel {
 
     /// Observe window focus loss (`WM_ACTIVATE` inactive / blur) and emit [`PanelEvent::Dismiss`].
     pub fn observe_blur_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let subscription = cx.observe_window_activation(window, |_, window, cx| {
+        let subscription = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                this.on_hide(cx);
                 cx.emit(PanelEvent::Dismiss);
             }
         });
@@ -280,13 +307,55 @@ impl Panel {
         window.set_background_appearance(self.appearance.window_background());
         cx.notify();
     }
+    fn render_body(
+        &self,
+        narrow: bool,
+        compact_split: bool,
+        reduce_motion: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if compact_split {
+            return if self.preview_open_narrow {
+                self.render_preview_pane(reduce_motion, cx)
+                    .into_any_element()
+            } else {
+                self.render_list_body(narrow, cx).into_any_element()
+            };
+        }
+        let palette = VaneTheme::get(cx).palette;
+        div()
+            .id("split-body")
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .child(
+                div()
+                    .w(relative(metrics::SPLIT_LIST_RATIO))
+                    .flex_none()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .border_r_1()
+                    .border_color(palette.hairline)
+                    .child(self.render_list_body(narrow, cx)),
+            )
+            .child(self.render_preview_pane(reduce_motion, cx))
+            .test_support()
+            .into_any_element()
+    }
 }
 
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = VaneTheme::get(cx).palette;
         let ui_font = KitTheme::global(cx).font_family.clone();
-        let narrow = window.viewport_size().width < metrics::NARROW_THRESHOLD;
+        let viewport_w = window.viewport_size().width;
+        let narrow = viewport_w < metrics::NARROW_THRESHOLD;
+        let compact_split = viewport_w < metrics::SPLIT_THRESHOLD;
         let reduce_motion = self.appearance.reduce_motion_active();
 
         let panel = div()
@@ -311,8 +380,8 @@ impl Render for Panel {
             .text_color(palette.text)
             .child(self.render_header(narrow, cx))
             .child(self.render_scope_strip(narrow, cx))
-            .child(self.render_list_body(narrow, cx))
-            .child(self.render_footer(narrow, cx))
+            .child(self.render_body(narrow, compact_split, reduce_motion, cx))
+            .child(self.render_footer(narrow, compact_split, cx))
             .child(
                 div()
                     .absolute()

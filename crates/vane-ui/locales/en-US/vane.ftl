@@ -67,3 +67,47 @@ key-esc = Esc
 hotkey-fallback = Alt+Space is in use — using { $shortcut }
 hotkey-unavailable = Global shortcut unavailable — Alt+Space and Ctrl+Alt+Space are in use
 focus-denied = Could not bring Vane to the front
+
+# Precision Split preview pane
+preview-region-label = Selected result preview
+preview-empty-title = Select a result to inspect
+preview-empty-hint = Text files, content matches, folders, and details appear here
+preview-loading = Loading preview...
+preview-truncated = Preview capped at 16 KiB
+preview-more-items = + { $count } more items
+preview-show = Preview
+preview-hide = Results
+preview-toggle-aria = Toggle preview pane
+key-preview = Ctrl+P
+
+# Preview notices
+preview-empty-file = Empty file
+preview-empty-folder = Empty folder
+preview-binary-file = Binary file — text preview unavailable
+preview-image-deferred = Image file — thumbnails arrive in v0.2
+preview-cloud-placeholder = Cloud-only file — skipped to avoid downloading
+preview-symlink-skipped = Symbolic link or reparse point — metadata only
+preview-no-access = Permission denied
+preview-missing = File or folder no longer exists
+
+# Preview metadata labels
+preview-meta-type = Type
+preview-meta-line = Line
+preview-meta-size = Size
+preview-meta-items = Items
+preview-meta-modified = Modified
+preview-meta-location = Location
+preview-meta-runs = Runs
+preview-meta-where = Where
+preview-meta-expression = Input
+
+# Preview item kind labels
+preview-kind-file = File
+preview-kind-ext = { $ext } file
+preview-kind-folder = Folder
+preview-kind-image = Image
+preview-kind-image-ext = { $ext } image
+preview-kind-app = App
+preview-kind-window = Window
+preview-kind-action = Action
+preview-line-number = Line { $line }

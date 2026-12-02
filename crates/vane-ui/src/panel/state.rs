@@ -9,6 +9,7 @@ use vane_core::query::{Intent, QueryKey, Revision, Scope, TargetId, parse};
 use vane_core::rank::{Found, Results, Slot, compose};
 
 use super::list::{build_entries, entry_index_for_slot};
+use super::preview::{PreviewData, PreviewReply, PreviewRequest};
 use super::{Panel, PanelEvent};
 use crate::l10n;
 
@@ -53,6 +54,70 @@ impl Panel {
     #[must_use]
     pub fn selected_target(&self) -> Option<&TargetId> {
         self.selected_target.as_ref()
+    }
+
+    /// Monotonic revision tagging the active async preview request.
+    #[must_use]
+    pub const fn preview_revision(&self) -> Revision {
+        self.preview_revision
+    }
+
+    /// Stable `TargetId` whose preview is currently active or loading, if any.
+    #[must_use]
+    pub fn preview_target(&self) -> Option<&TargetId> {
+        self.preview_target.as_ref()
+    }
+
+    /// Loaded preview payload currently held for the selected row, if any.
+    #[must_use]
+    pub fn preview_data(&self) -> Option<&PreviewData> {
+        self.preview_data.as_ref()
+    }
+
+    /// Total UTF-8 bytes held in the active preview buffer (`0` when released or cleared).
+    #[must_use]
+    pub fn held_preview_bytes(&self) -> usize {
+        self.preview_data
+            .as_ref()
+            .map_or(0, PreviewData::buffer_bytes)
+    }
+
+    /// `true` when narrow-width compact mode currently displays the preview pane.
+    #[must_use]
+    pub const fn is_preview_open_narrow(&self) -> bool {
+        self.preview_open_narrow
+    }
+
+    /// Toggle the compact narrow-width preview pane on or off.
+    pub fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        self.preview_open_narrow = !self.preview_open_narrow;
+        cx.notify();
+    }
+
+    /// Apply an async preview reply if its `(revision, target_id)` still matches selection.
+    ///
+    /// Returns `false` and drops the reply when stale, mismatched, or after hide/selection change.
+    pub fn apply_preview(&mut self, reply: PreviewReply, cx: &mut Context<Self>) -> bool {
+        if reply.revision != self.preview_revision
+            || self.preview_target.as_ref() != Some(&reply.target_id)
+        {
+            return false;
+        }
+        self.preview_data = Some(reply.data);
+        cx.notify();
+        true
+    }
+
+    /// Invalidate in-flight preview work and release all held preview buffers immediately on hide.
+    pub fn on_hide(&mut self, cx: &mut Context<Self>) {
+        self.preview_open_narrow = false;
+        self.preview_data = None;
+        self.preview_target = None;
+        self.preview_revision = self.preview_revision.next();
+        self.emit_preview_request(PreviewRequest::Clear {
+            revision: self.preview_revision,
+        });
+        cx.notify();
     }
 
     /// `true` when the search text field currently holds keyboard focus in `window`.
@@ -261,12 +326,19 @@ impl Panel {
     }
 
     pub(super) fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preview_open_narrow {
+            self.preview_open_narrow = false;
+            self.focus_input(window, cx);
+            cx.notify();
+            return;
+        }
         let has_query = !self.query_text(cx).is_empty();
         if has_query || self.scope != Scope::All {
             self.scope = Scope::All;
             self.clear_query(window, cx);
             return;
         }
+        self.on_hide(cx);
         cx.emit(PanelEvent::Dismiss);
     }
 
@@ -331,7 +403,33 @@ impl Panel {
         if let Some(entry_ix) = entry_index_for_slot(&self.entries, clamped) {
             self.list_state.scroll_to_reveal_item(entry_ix);
         }
+        self.sync_preview_for_selection();
         cx.notify();
+    }
+
+    pub(super) fn sync_preview_for_selection(&mut self) {
+        if self.preview_target == self.selected_target {
+            return;
+        }
+        self.preview_data = None;
+        self.preview_target = self.selected_target.clone();
+        self.preview_revision = self.preview_revision.next();
+        let request = match self.results.slot(self.selected_slot) {
+            Some(Slot::Item(item)) => PreviewRequest::Load {
+                revision: self.preview_revision,
+                item: Box::new(item.clone()),
+            },
+            Some(Slot::Answer(_)) | None => PreviewRequest::Clear {
+                revision: self.preview_revision,
+            },
+        };
+        self.emit_preview_request(request);
+    }
+
+    fn emit_preview_request(&self, request: PreviewRequest) {
+        if let Some(sink) = &self.on_preview_request {
+            sink(request);
+        }
     }
 
     fn sync_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {

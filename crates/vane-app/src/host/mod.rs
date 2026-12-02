@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use vane_core::query::{Intent, Revision, Scope};
-use vane_ui::panel::{PanelStatus, QueryCallback};
+use vane_ui::panel::{PanelStatus, PreviewRequest, PreviewRequestCallback, QueryCallback};
 #[cfg(not(windows))]
 use vane_ui::summon::{FocusOutcome, MonitorWorkArea, NativeWindowHandle, RectPx};
 use vane_ui::summon::{
@@ -25,9 +25,12 @@ use vane_ui::summon::{
 use vane_ui::theme::SystemAccessibility;
 use vane_ui::theme::{Appearance, BackdropPreference, ThemeChoice};
 
+use crate::local::roots::SystemPlaceholderDetector;
+use crate::preview::PreviewLoader;
 use crate::search::{SearchCoordinator, SearchPatch, SearchProvider};
 
 const QUERY_CHANNEL_CAPACITY: usize = 16;
+const PREVIEW_CHANNEL_CAPACITY: usize = 16;
 const TELEMETRY_CHANNEL_CAPACITY: usize = 64;
 const COORDINATOR_WAIT_SLICE: Duration = Duration::from_millis(25);
 
@@ -80,6 +83,11 @@ pub fn launch_resident(options: ResidentOptions) {
         });
     });
 
+    let (preview_tx, preview_rx) = mpsc::sync_channel::<PreviewRequest>(PREVIEW_CHANNEL_CAPACITY);
+    let on_preview_request: PreviewRequestCallback = Arc::new(move |request| {
+        let _ = preview_tx.try_send(request);
+    });
+
     let config = ResidentConfig {
         host,
         appearance,
@@ -87,7 +95,9 @@ pub fn launch_resident(options: ResidentOptions) {
         on_query: Some(on_query),
         on_copy_answer: None,
         on_activate: None,
+        on_preview_request: Some(on_preview_request),
         on_ready: Some(Box::new(move |commander, updater, _handle| {
+            start_preview_pump(preview_rx, updater.clone());
             start_search_pump(query_rx, updater);
             start_platform_listeners(commander);
             let ready_us = started_at.elapsed().as_micros();
@@ -181,6 +191,33 @@ struct IdleProvider;
 
 impl SearchProvider for IdleProvider {
     fn search(&self, _intent: &Intent, _cancel: &AtomicBool, _emit: &mut dyn FnMut(SearchPatch)) {}
+}
+
+fn start_preview_pump(rx: mpsc::Receiver<PreviewRequest>, updater: PanelUpdater) {
+    let builder = thread::Builder::new().name("vane-preview-pump".to_owned());
+    let spawned = builder.spawn(move || run_preview_pump(rx, updater));
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "could not spawn preview pump thread");
+    }
+}
+
+fn run_preview_pump(rx: mpsc::Receiver<PreviewRequest>, updater: PanelUpdater) {
+    let sink = Arc::new(move |reply| {
+        let _ = updater.try_send(PanelUpdate::Preview(reply));
+    });
+    let Ok(mut loader) =
+        PreviewLoader::with_options(Arc::new(SystemPlaceholderDetector), Some(sink))
+    else {
+        tracing::warn!("could not start background PreviewLoader");
+        return;
+    };
+    while let Ok(first) = rx.recv() {
+        let mut latest = first;
+        while let Ok(newer) = rx.try_recv() {
+            latest = newer;
+        }
+        loader.handle_request(latest);
+    }
 }
 
 fn start_search_pump(rx: mpsc::Receiver<QueryRequest>, updater: PanelUpdater) {
