@@ -18,7 +18,7 @@ use vane_core::rank::{
 
 use super::preview::{
     PreviewBody, PreviewData, PreviewDetail, PreviewDetailKey, PreviewItemKind, PreviewLine,
-    PreviewNotice, PreviewReply, PreviewRequest, PreviewValue, middle_path,
+    PreviewNotice, PreviewReply, PreviewRequest, PreviewValue, crumbs, middle_path,
 };
 use super::{Panel, PanelConfig, PanelStatus, init};
 use crate::l10n;
@@ -584,4 +584,19 @@ fn preview_pane_narrow_width_collapses_and_toggles_without_clipping(cx: &mut Tes
         bytes: 0..1,
     };
     assert_eq!(dummy_range.chars.start, 0);
+}
+
+#[test]
+fn preview_breadcrumb_never_shows_verbatim_prefix() {
+    use std::path::Path;
+
+    assert_eq!(
+        crumbs(Path::new(r"\\?\C:\Users\admin\Documents")),
+        "C: › Users › admin › Documents"
+    );
+    assert_eq!(
+        crumbs(Path::new(r"\\?\UNC\fileserver\share\docs")),
+        "fileserver › share › docs"
+    );
+    assert_eq!(crumbs(Path::new(r"D:\plain\folder")), "D: › plain › folder");
 }

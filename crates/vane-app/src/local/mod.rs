@@ -12,6 +12,8 @@ pub mod router;
 use std::path::Path;
 use std::time::SystemTime;
 
+use vane_core::verbatim::display_text;
+
 pub use content::{
     CONTENT_DEADLINE, CONTENT_MAX_DEPTH, ContentConfig, ContentQuery, ContentReply, ContentStatus,
     LineHit, MAX_CONTENT_FILE_BYTES, MAX_CONTENT_HITS, MAX_CONTENT_HITS_PER_FILE,
@@ -30,18 +32,19 @@ pub use roots::{
 };
 pub use router::{CoverageStatus, FileRouter, FileSearchReply, FileSource};
 
-/// Human-readable folder path (abbreviates `$HOME` as `~` on Unix; preserves Windows paths).
+/// Human-readable folder path (abbreviates `$HOME` as `~` on Unix; Windows verbatim `\\?\`
+/// prefixes are stripped so rows and `Location` show the plain `C:\...` or `\\server\share` form).
 #[must_use]
 pub fn display_path(path: &Path) -> String {
-    let text = path.to_string_lossy();
+    let text = display_text(path);
     if cfg!(windows) {
-        return text.into_owned();
+        return text;
     }
     match std::env::var("HOME") {
         Ok(home) if !home.is_empty() && text.starts_with(&home) => {
             format!("~{}", &text[home.len()..])
         }
-        _ => text.into_owned(),
+        _ => text,
     }
 }
 

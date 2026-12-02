@@ -6,6 +6,7 @@ pub mod actions;
 pub mod instant;
 pub mod query;
 pub mod rank;
+pub mod verbatim;
 
 /// Canonical lowercase executable name.
 pub const APP_NAME: &str = "vane";

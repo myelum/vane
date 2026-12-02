@@ -11,6 +11,10 @@ use std::thread;
 use std::time::Duration;
 
 use thiserror::Error;
+#[cfg(not(windows))]
+use vane_core::verbatim::strip_verbatim;
+#[cfg(windows)]
+use vane_core::verbatim::{VERBATIM_HEAD_UNITS, strip_verbatim_wide};
 
 /// Exact byte length of the Win32 `DROPFILES` header (`pFiles: u32, pt: POINT, fNC: BOOL, fWide: BOOL`).
 pub const DROPFILES_HEADER_SIZE: usize = 20;
@@ -152,7 +156,17 @@ fn append_bounded_path_utf16(
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
-        for unit in path.as_os_str().encode_wide() {
+        // Strip a `\\?\` verbatim prefix first: Explorer and `GetFileDropList()` reject it.
+        let mut units = path.as_os_str().encode_wide();
+        let mut head = [0u16; VERBATIM_HEAD_UNITS];
+        let mut filled = 0;
+        for slot in &mut head {
+            let Some(unit) = units.next() else { break };
+            *slot = unit;
+            filled += 1;
+        }
+        let plain_head = strip_verbatim_wide(&head[..filled]);
+        for unit in plain_head.iter().copied().chain(units) {
             if unit == 0 {
                 return Err(ClipboardError::InvalidPath(path.to_path_buf()));
             }
@@ -161,7 +175,8 @@ fn append_bounded_path_utf16(
     }
     #[cfg(not(windows))]
     {
-        for unit in path.to_string_lossy().encode_utf16() {
+        let lossy = path.to_string_lossy();
+        for unit in strip_verbatim(&lossy).encode_utf16() {
             if unit == 0 {
                 return Err(ClipboardError::InvalidPath(path.to_path_buf()));
             }

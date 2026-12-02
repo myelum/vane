@@ -15,6 +15,7 @@ use gpui_kit::{
 };
 use vane_core::instant::{Answer, group_number};
 use vane_core::rank::{Item, Kind, Slot, Target};
+use vane_core::verbatim::display_text;
 
 use super::Panel;
 use super::instant::{alternate_label, answer_kind_label, tabular_numerals};
@@ -575,8 +576,8 @@ fn format_thousands(value: u64) -> String {
     group_number(&value.to_string())
 }
 
-fn crumbs(folder: &Path) -> String {
-    let raw = folder.to_string_lossy();
+pub(super) fn crumbs(folder: &Path) -> String {
+    let raw = display_text(folder);
     middle_path(&raw, 42)
         .split(['/', '\\'])
         .filter(|part| !part.is_empty())

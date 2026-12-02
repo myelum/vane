@@ -12,6 +12,7 @@ use thiserror::Error;
 use vane_core::actions::{ActionId, ActionRequest, ActionTarget};
 use vane_core::query::Command;
 use vane_core::rank::{Launch, Target};
+use vane_core::verbatim::{display_text, shell_path};
 
 use crate::catalog::launch::{LaunchBackend, LaunchError, SystemLaunchBackend, launch_app};
 use crate::catalog::windows::{SwitchError, WindowCatalog};
@@ -218,7 +219,7 @@ impl ActionDispatcher {
     fn dispatch_open(&self, target: &Target) -> Result<DispatchOutcome, DispatchError> {
         let path = extract_path(target).ok_or(DispatchError::MissingPath)?;
         validate_existing_path(path)?;
-        self.shell.open_path(path)?;
+        self.shell.open_path(&shell_path(path))?;
         Ok(DispatchOutcome::Dismiss)
     }
 
@@ -254,14 +255,14 @@ impl ActionDispatcher {
     fn dispatch_reveal(&self, target: &Target) -> Result<DispatchOutcome, DispatchError> {
         let path = extract_path(target).ok_or(DispatchError::MissingPath)?;
         validate_existing_path(path)?;
-        self.shell.reveal_path(path)?;
+        self.shell.reveal_path(&shell_path(path))?;
         Ok(DispatchOutcome::Dismiss)
     }
 
     fn dispatch_copy_path(&self, target: &Target) -> Result<DispatchOutcome, DispatchError> {
         let path = extract_path(target).ok_or(DispatchError::MissingPath)?;
         validate_path_syntax(path)?;
-        self.clipboard.write_text(&path.to_string_lossy())?;
+        self.clipboard.write_text(&display_text(path))?;
         Ok(DispatchOutcome::Copied {
             notice_l10n_key: "action-copied-path",
         })

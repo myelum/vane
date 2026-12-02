@@ -245,6 +245,78 @@ fn actions_drawer_cf_hdrop_dropfiles_binary_encoding_and_validation() {
     ));
 }
 
+fn decode_hdrop_paths(buffer: &[u8]) -> Vec<String> {
+    let units = decode_utf16_le(&buffer[DROPFILES_HEADER_SIZE..]);
+    units[..units.len() - 1]
+        .split(|&u| u == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(String::from_utf16_lossy)
+        .collect()
+}
+
+#[test]
+fn actions_drawer_cf_hdrop_strips_verbatim_prefix_for_disk_and_unc_paths() {
+    let buffer = encode_cf_hdrop(&[
+        PathBuf::from(r"\\?\C:\Users\admin\report.txt"),
+        PathBuf::from(r"\\?\UNC\fileserver\share\docs\b.txt"),
+        PathBuf::from(r"D:\plain\kept.txt"),
+    ])
+    .expect("CF_HDROP buffer should encode");
+    assert_eq!(
+        decode_hdrop_paths(&buffer),
+        vec![
+            r"C:\Users\admin\report.txt".to_owned(),
+            r"\\fileserver\share\docs\b.txt".to_owned(),
+            r"D:\plain\kept.txt".to_owned(),
+        ],
+        "DROPFILES must never carry the verbatim prefix Explorer rejects"
+    );
+}
+
+#[test]
+fn actions_drawer_copy_path_strips_verbatim_prefix() {
+    let harness = build_dispatch_harness().expect("dispatch harness");
+    for (raw, expected_text) in [
+        (
+            r"\\?\C:\Users\admin\report.txt",
+            r"C:\Users\admin\report.txt",
+        ),
+        (
+            r"\\?\UNC\fileserver\share\docs\b.txt",
+            r"\\fileserver\share\docs\b.txt",
+        ),
+    ] {
+        let path = PathBuf::from(raw);
+        let target = ActionTarget::Item {
+            id: TargetId::for_path(&path),
+            kind: Kind::File,
+            title: "report.txt".into(),
+            target: Target::Path(path),
+        };
+        let out = harness
+            .dispatcher
+            .dispatch(&ActionRequest {
+                revision: Revision(1),
+                action: ActionId::CopyPath,
+                target,
+            })
+            .expect("copy path succeeds");
+        assert_eq!(
+            out,
+            DispatchOutcome::Copied {
+                notice_l10n_key: "action-copied-path"
+            }
+        );
+        assert_eq!(
+            lock_unpoisoned(&harness.clipboard.texts)
+                .last()
+                .map(String::as_str),
+            Some(expected_text),
+            "Copy path must put the plain Win32 path on CF_UNICODETEXT"
+        );
+    }
+}
+
 #[test]
 fn actions_drawer_cf_unicodetext_encoding_and_nul_rejection() {
     let text = "42 · Café 東京 🦀";
