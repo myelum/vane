@@ -1,11 +1,6 @@
 [workspace]
 resolver = "2"
-members = [
-    "crates/vane-core",
-    "crates/vane-ui",
-    "crates/vane-app",
-    "xtask",
-]
+members = ["crates/vane-core", "crates/vane-ui", "crates/vane-app", "xtask"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +8,10 @@ edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
 publish = false
+
+[workspace.dependencies]
+fend-core = "=1.5.9"
+nucleo-matcher = "=0.3.1"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -2,6 +2,10 @@
 //!
 //! Kept free of UI and operating-system dependencies so domain rules stay fast to test.
 
+pub mod instant;
+pub mod query;
+pub mod rank;
+
 /// Canonical lowercase executable name.
 pub const APP_NAME: &str = "vane";
 
