@@ -1,0 +1,28 @@
+Vane
+Copyright (c) the Vane contributors
+
+Vane is dual-licensed under the MIT License (LICENSE-MIT) and the
+Apache License, Version 2.0 (LICENSE-APACHE).
+
+This distribution relies on the following third-party Rust crates and
+bundled assets from crates.io:
+
+1. GPUI Kit (`gpui-kit` 0.9.1, `gpui-base` 0.9.1, `gpui-component` 0.9.1,
+   `gpui-kit-assets` 0.9.1)
+   - Source: https://github.com/longbridge/gpui-kit
+   - Crate license: Apache-2.0
+
+2. GPUI (`gpui-pre` 0.3.12 and `gpui-pre-*` crates, transitive via `gpui-kit`)
+   - Source: https://github.com/zed-industries/zed
+   - License: Apache-2.0
+
+3. Lucide Icons (`1.43.0`, default component SVGs bundled via `gpui-kit-assets`)
+   - Source: https://github.com/lucide-icons/lucide
+   - License: ISC License
+     Copyright (c) 2026 Lucide Icons and Contributors
+   - Feather-derived icons within Lucide are licensed under the MIT License:
+     Copyright (c) 2013-present Cole Bemis
+
+4. Fonts and external engines
+   - Fonts: Vane uses system fonts only; no third-party font files are bundled.
+   - Binary engines: Vane links no PDFium or Tree-sitter grammar crates.
