@@ -61,6 +61,8 @@ pub struct Palette {
     pub danger: Hsla,
     /// Soft tinted error banner background wash.
     pub danger_wash: Hsla,
+    /// High-contrast foreground rendered on solid danger fills (for example the close-button hover).
+    pub on_danger: Hsla,
     /// Ambient drop shadow color.
     pub shadow: Hsla,
 }
@@ -122,6 +124,7 @@ impl Palette {
             warning: oklch(0.496, 0.102, 80.0),
             danger,
             danger_wash: with_alpha(danger, 0.10),
+            on_danger: oklch(0.99, 0.008, 25.0),
             shadow: black(0.20),
         }
     }
@@ -153,6 +156,7 @@ impl Palette {
             warning: oklch(0.82, 0.13, 80.0),
             danger,
             danger_wash: with_alpha(danger, 0.14),
+            on_danger: oklch(0.22, 0.03, 25.0),
             shadow: black(0.45),
         }
     }
@@ -267,6 +271,12 @@ mod tests {
                 assert_surface_contrast(surface_name, surface, inks, mode, glass);
             }
         }
+        let danger_bg = composite(p.danger, composite(p.panel, WHITE));
+        let on_danger_ratio = contrast_ratio(composite(p.on_danger, danger_bg), danger_bg);
+        assert!(
+            on_danger_ratio >= 4.5,
+            "on_danger ({mode:?}, glass={glass}) contrast {on_danger_ratio:.2} < 4.5"
+        );
         let amber_bg = composite(p.amber, composite(p.panel, WHITE));
         let on_amber_ratio = contrast_ratio(composite(p.on_amber, amber_bg), amber_bg);
         assert!(

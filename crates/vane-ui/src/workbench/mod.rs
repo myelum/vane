@@ -7,10 +7,13 @@
 mod appearance_cards;
 mod model;
 mod system_cards;
+mod titlebar;
 
 #[cfg(test)]
 #[path = "tests.rs"]
 mod workbench_ui;
+
+use std::sync::Arc;
 
 use gpui_kit::component::Icon;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -19,7 +22,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, Entity, EventEmitter,
     FontWeight, Role, SharedString, Subscription, TestSupportExt, TitlebarOptions, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowOptions, div, px, size,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions, div, px, size,
 };
 
 pub use model::{
@@ -29,6 +32,7 @@ pub use model::{
 };
 
 use crate::l10n;
+use crate::summon::{NativeWindowHandle, extract_native_handle};
 use crate::theme::{
     self, Appearance, BackdropPreference, Mode, Palette, SystemAccessibility, ThemeChoice,
     VaneTheme, metrics,
@@ -53,10 +57,14 @@ pub fn workbench_window_options(cx: &App) -> WindowOptions {
     );
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        // The title stays set for the taskbar, Alt+Tab and screen readers; the native caption is
+        // hidden because `render_titlebar` draws a themed one inside the window.
         titlebar: Some(TitlebarOptions {
             title: Some(SharedString::from(l10n::text("workbench-title"))),
+            appears_transparent: true,
             ..TitlebarOptions::default()
         }),
+        window_decorations: Some(WindowDecorations::Client),
         focus: true,
         show: true,
         window_background: WindowBackgroundAppearance::Opaque,
@@ -65,10 +73,14 @@ pub fn workbench_window_options(cx: &App) -> WindowOptions {
     }
 }
 
+/// Callback run on the UI thread with the native handle of every newly opened Workbench window.
+pub type WorkbenchWindowCallback = Arc<dyn Fn(NativeWindowHandle) + Send + Sync>;
+
 /// Single-instance Workbench window tracker owned by the resident controller.
 pub(crate) struct WorkbenchWindowSlot {
     snapshot: WorkbenchSnapshot,
     on_command: Option<WorkbenchCommandCallback>,
+    on_window_opened: Option<WorkbenchWindowCallback>,
     open_window: Option<(AnyWindowHandle, Entity<Workbench>)>,
 }
 
@@ -81,7 +93,22 @@ impl WorkbenchWindowSlot {
         Self {
             snapshot,
             on_command,
+            on_window_opened: None,
             open_window: None,
+        }
+    }
+
+    /// Register the host hook that receives each opened window's native handle (window icons).
+    pub(crate) fn set_on_window_opened(&mut self, callback: Option<WorkbenchWindowCallback>) {
+        self.on_window_opened = callback;
+    }
+
+    fn notify_window_opened(&self, handle: AnyWindowHandle, cx: &mut App) {
+        let Some(callback) = &self.on_window_opened else {
+            return;
+        };
+        if let Ok(Some(native)) = handle.update(cx, |_, window, _| extract_native_handle(window)) {
+            callback(native);
         }
     }
 
@@ -109,6 +136,7 @@ impl WorkbenchWindowSlot {
             cx.new(|cx| Workbench::new(config, window, cx))
         }) {
             Ok((handle, entity)) => {
+                self.notify_window_opened(handle, cx);
                 self.open_window = Some((handle, entity));
             }
             Err(error) => {
@@ -319,27 +347,13 @@ impl Workbench {
             .id("workbench-header")
             .flex_none()
             .px(px(16.0))
-            .py(px(12.0))
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .rounded_t(metrics::RADIUS)
+            .py(px(10.0))
             .bg(palette.chrome)
             .border_b_1()
             .border_color(palette.hairline)
-            .child(
-                div()
-                    .text_size(metrics::TEXT_INPUT)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette.text)
-                    .child(l10n::text("workbench-title")),
-            )
-            .child(
-                div()
-                    .text_size(metrics::TEXT_SMALL)
-                    .text_color(palette.muted)
-                    .child(l10n::text("workbench-subtitle")),
-            )
+            .text_size(metrics::TEXT_SMALL)
+            .text_color(palette.muted)
+            .child(l10n::text("workbench-subtitle"))
             .test_support()
             .into_any_element()
     }
@@ -522,10 +536,17 @@ impl Render for Workbench {
             .flex_col()
             .overflow_hidden()
             .bg(palette.panel)
-            .rounded(metrics::RADIUS)
+            .map(|root| {
+                if window.is_maximized() {
+                    root
+                } else {
+                    root.rounded(metrics::RADIUS)
+                }
+            })
             .font_family(ui_font)
             .text_size(metrics::TEXT_BODY)
             .text_color(palette.text)
+            .child(titlebar::render_titlebar(&palette, window))
             .child(self.render_header(&palette))
             .child(body)
             .test_support()

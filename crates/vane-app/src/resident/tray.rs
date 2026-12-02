@@ -218,16 +218,18 @@ mod windows_impl {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-        IDI_APPLICATION, LoadIconW, MF_STRING, MSG, PostMessageW, PostQuitMessage,
-        RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW,
-        TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP,
-        WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DWMCOMPOSITIONCHANGED, WM_LBUTTONDBLCLK,
-        WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_THEMECHANGED,
-        WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+        DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetSystemMetrics,
+        GetWindowLongPtrW, IDI_APPLICATION, LoadIconW, MF_STRING, MSG, PostMessageW,
+        PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON,
+        SetForegroundWindow, SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+        WM_DWMCOMPOSITIONCHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL,
+        WM_RBUTTONUP, WM_SETTINGCHANGE, WM_THEMECHANGED, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+        WS_OVERLAPPED,
     };
 
     use super::{DEFAULT_TRAY_TOOLTIP, TrayBackend, TrayCommand, TrayController, TrayError};
+    use crate::resident::app_icon;
 
     const WM_TRAY_ICON: u32 = WM_APP + 1;
     const TRAY_ICON_ID: u32 = 1;
@@ -599,8 +601,13 @@ mod windows_impl {
         for (slot, unit) in tip.iter_mut().take(127).zip(tooltip.encode_utf16()) {
             *slot = unit;
         }
-        // SAFETY: Loads the standard application icon handle without allocating owned resources.
-        let hicon = unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) };
+        // SAFETY: Pure metric query with a valid index.
+        let edge = unsafe { GetSystemMetrics(SM_CXSMICON) };
+        let hicon = app_icon::load_app_icon(edge).unwrap_or_else(|| {
+            // SAFETY: Loads the standard application icon handle without allocating owned
+            // resources; only reached when the Vane icon resource is not embedded.
+            unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) }
+        });
         NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,

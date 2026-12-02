@@ -4,6 +4,7 @@
 //! wake requests only after verifying same-user ownership, and maintains a
 //! `TaskbarCreated`-resilient tray menu (`Open`, `Settings`, `Quit`).
 
+pub mod app_icon;
 pub mod tray;
 pub mod wake;
 

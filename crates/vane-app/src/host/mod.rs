@@ -37,6 +37,7 @@ use crate::catalog::{AppCatalog, WindowCatalog};
 use crate::dispatch::ActionDispatcher;
 use crate::index::IndexClient;
 use crate::local::{FileRouter, LocalFiles};
+use crate::resident::app_icon;
 #[cfg(not(windows))]
 use crate::settings::FallbackHotkeyRegistrar;
 #[cfg(windows)]
@@ -157,10 +158,12 @@ fn build_resident_config(
         on_preview_request: Some(on_preview_request),
         workbench_initial: Some(workbench_initial),
         on_workbench_command: Some(on_workbench_command),
+        on_workbench_window: Some(Arc::new(|handle| app_icon::apply_window_icons(handle.0))),
         on_hide: Some(on_hide),
         on_summon: Some(on_summon),
         on_ready: Some(Box::new(move |commander, updater, native_handle| {
             relay.attach(commander.clone());
+            app_icon::apply_window_icons(native_handle.0);
             hooks.schedule_ready_trim();
             boot_resident_workers(ResidentWorkerBoot {
                 controller,

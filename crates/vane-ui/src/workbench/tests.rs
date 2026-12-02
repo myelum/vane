@@ -14,6 +14,7 @@ use gpui_kit::{
     WindowBounds, WindowOptions, px, size,
 };
 
+use super::titlebar::{Control, DRAG_ID, TITLE_ID, TITLEBAR_ID};
 use super::{
     CorruptStoreNotice, HOTKEY_PRESETS, HotkeyRebindFeedback, ProviderKind, Workbench,
     WorkbenchCommand, WorkbenchConfig, WorkbenchIndexStatus, WorkbenchProviderToggles,
@@ -25,7 +26,7 @@ use crate::theme::contrast::{
 };
 use crate::theme::{
     Appearance, BackdropPreference, Mode, Palette, SystemAccessibility, ThemeChoice, VaneTheme,
-    prepare_theme,
+    metrics, prepare_theme,
 };
 
 const WHITE: Rgba = Rgba {
@@ -561,6 +562,10 @@ fn workbench_ftl_keys_exist_and_are_non_empty() {
     for key in [
         "panel-open-settings",
         "workbench-title",
+        "workbench-titlebar-minimize",
+        "workbench-titlebar-maximize",
+        "workbench-titlebar-restore",
+        "workbench-titlebar-close",
         "workbench-rail-all",
         "workbench-rail-appearance",
         "workbench-rail-hotkey",
@@ -650,5 +655,208 @@ async fn workbench_window_slot_starts_checking_and_probes_index_on_first_open(
     assert!(
         fired.contains(&WorkbenchCommand::RefreshIndexStatus),
         "opening Workbench must trigger RefreshIndexStatus probe rather than claiming offline"
+    );
+}
+
+#[gpui_kit::test]
+async fn workbench_window_hides_native_caption_and_keeps_the_taskbar_title(
+    cx: &mut TestAppContext,
+) {
+    let options = cx.update(|cx| {
+        gpui_kit::init(cx);
+        super::workbench_window_options(cx)
+    });
+    let titlebar = options.titlebar.expect("workbench keeps a titlebar record");
+    assert!(
+        titlebar.appears_transparent,
+        "the native caption must be hidden so the themed titlebar replaces it"
+    );
+    assert_eq!(
+        titlebar.title.as_ref().map(|title| title.to_string()),
+        Some(l10n::text("workbench-title")),
+        "taskbar, Alt+Tab and screen readers still need the window title"
+    );
+    assert_eq!(
+        options.window_decorations,
+        Some(gpui_kit::WindowDecorations::Client),
+        "client decorations are required for the drawn titlebar on every platform"
+    );
+}
+
+#[test]
+fn titlebar_controls_map_to_native_areas_and_distinct_localized_labels() {
+    use gpui_kit::WindowControlArea;
+
+    assert_eq!(Control::for_maximized(false), Control::Maximize);
+    assert_eq!(Control::for_maximized(true), Control::Restore);
+    assert_eq!(Control::Minimize.area(), WindowControlArea::Min);
+    assert_eq!(Control::Maximize.area(), WindowControlArea::Max);
+    assert_eq!(
+        Control::Restore.area(),
+        WindowControlArea::Max,
+        "Restore must reuse the native maximize hit region"
+    );
+    assert_eq!(Control::Close.area(), WindowControlArea::Close);
+
+    let all = [
+        Control::Minimize,
+        Control::Maximize,
+        Control::Restore,
+        Control::Close,
+    ];
+    let labels: Vec<String> = all
+        .iter()
+        .map(|control| l10n::text(control.label_key()))
+        .collect();
+    for (control, label) in all.iter().zip(&labels) {
+        assert!(!label.is_empty(), "{control:?} needs a localized label");
+        assert_ne!(
+            label,
+            control.label_key(),
+            "{control:?} label key is missing"
+        );
+    }
+    let mut unique = labels.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(
+        unique.len(),
+        labels.len(),
+        "labels must be distinct: {labels:?}"
+    );
+}
+
+#[gpui_kit::test]
+async fn titlebar_fits_without_clipping_at_narrow_standard_and_maximized_widths(
+    cx: &mut TestAppContext,
+) {
+    for (width, height) in [
+        (px(390.0), px(720.0)),
+        (px(420.0), px(720.0)),
+        (px(780.0), px(600.0)),
+        (px(1920.0), px(1080.0)),
+    ] {
+        let h = open_workbench(cx, WorkbenchSnapshot::default(), width, height);
+        let bar = h
+            .bounds(TITLEBAR_ID, cx)
+            .expect("titlebar renders at every width");
+        assert_eq!(bar.size.width, width, "{width:?}: bar spans the window");
+        assert_eq!(
+            bar.size.height,
+            metrics::TITLEBAR_HEIGHT,
+            "{width:?}: bar height"
+        );
+        assert!(
+            bar.origin.y <= px(0.5),
+            "{width:?}: bar sits at the very top"
+        );
+
+        let drag = h.bounds(DRAG_ID, cx).expect("drag region renders");
+        let title = h.bounds(TITLE_ID, cx).expect("title renders");
+        assert!(
+            drag.size.width > px(0.0),
+            "{width:?}: drag region must keep space"
+        );
+        assert!(
+            title.size.width > px(24.0),
+            "{width:?}: title is not squeezed out"
+        );
+        assert!(
+            title.right() <= drag.right() + px(0.5),
+            "{width:?}: title stays in drag region"
+        );
+
+        let controls = [Control::Minimize, Control::Maximize, Control::Close]
+            .map(|control| (control, h.bounds(control.id(), cx)));
+        let mut previous_right = drag.right();
+        for (control, bounds) in controls {
+            let bounds = bounds.unwrap_or_else(|| panic!("{width:?}: {control:?} is missing"));
+            assert_eq!(bounds.size.width, metrics::TITLEBAR_CONTROL_WIDTH);
+            assert!(
+                bounds.size.height <= metrics::TITLEBAR_HEIGHT
+                    && bounds.size.height >= metrics::TITLEBAR_HEIGHT - px(1.5),
+                "{width:?}: {control:?} fills the bar below its 1 px bottom border"
+            );
+            assert!(
+                bounds.origin.x >= previous_right - px(0.5),
+                "{width:?}: {control:?} overlaps its neighbour"
+            );
+            assert!(
+                bounds.right() <= width + px(0.5),
+                "{width:?}: {control:?} is clipped"
+            );
+            previous_right = bounds.right();
+        }
+        assert!(
+            (previous_right - width).abs() <= px(0.5),
+            "{width:?}: Close must sit flush against the right edge"
+        );
+    }
+}
+
+#[gpui_kit::test]
+async fn titlebar_controls_are_named_buttons_with_localized_labels(cx: &mut TestAppContext) {
+    let h = open_workbench(cx, WorkbenchSnapshot::default(), px(420.0), px(720.0));
+    for control in [Control::Minimize, Control::Maximize, Control::Close] {
+        assert_eq!(
+            h.label(control.id(), cx),
+            Some(l10n::text(control.label_key())),
+            "{control:?} must expose its localized accessible name"
+        );
+    }
+}
+
+/// Assert idle, hover and pressed ink of every control meets AA over the composited `bar`.
+fn assert_titlebar_states_aa(p: &Palette, bar: Rgba, mode: Mode, glass: bool) {
+    for control in [
+        Control::Minimize,
+        Control::Maximize,
+        Control::Restore,
+        Control::Close,
+    ] {
+        let hover = control.hover_colors(p);
+        let pressed = control.pressed_colors(p);
+        for (state, ink, surface) in [
+            ("idle", p.text, bar),
+            ("hover", hover.ink, composite(hover.fill, bar)),
+            ("pressed", pressed.ink, composite(pressed.fill, bar)),
+        ] {
+            let r = ratio(composite(ink, surface), surface);
+            assert!(
+                meets_text_aa(ink, surface),
+                "{control:?} {state} ({mode:?} glass={glass}): {r:.2} < {MIN_TEXT_CONTRAST}"
+            );
+        }
+    }
+    assert!(
+        meets_text_aa(p.on_amber, composite(p.amber, bar)),
+        "brand chevron ({mode:?} glass={glass}) must stay legible on the amber tile"
+    );
+}
+
+#[test]
+fn titlebar_control_states_meet_wcag_aa_in_dark_and_light() {
+    for mode in [Mode::Light, Mode::Dark] {
+        for glass in [false, true] {
+            let p = Palette::new(mode, glass);
+            for backdrop in [WHITE, BLACK] {
+                let bar = composite(p.chrome, composite(p.panel, backdrop));
+                assert_titlebar_states_aa(&p, bar, mode, glass);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+#[gpui_kit::test]
+async fn titlebar_close_button_closes_the_window_without_native_hit_testing(
+    cx: &mut TestAppContext,
+) {
+    let h = open_workbench(cx, WorkbenchSnapshot::default(), px(420.0), px(720.0));
+    h.with(cx, |window, cx| window.click(Control::Close.id(), cx));
+    cx.run_until_parked();
+    assert!(
+        cx.update_window(h.window, |_, _, _| ()).is_err(),
+        "Close must remove the window when the platform does not hit-test the caption"
     );
 }

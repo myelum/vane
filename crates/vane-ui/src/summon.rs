@@ -39,7 +39,8 @@ use crate::panel::{
 };
 use crate::theme::{Appearance, SystemAccessibility, metrics, prepare_theme};
 use crate::workbench::{
-    WorkbenchCommandCallback, WorkbenchSnapshot, WorkbenchUpdate, WorkbenchWindowSlot,
+    WorkbenchCommandCallback, WorkbenchSnapshot, WorkbenchUpdate, WorkbenchWindowCallback,
+    WorkbenchWindowSlot,
 };
 
 const COMMAND_CHANNEL_CAPACITY: usize = 16;
@@ -205,6 +206,8 @@ pub struct ResidentConfig {
     pub workbench_initial: Option<WorkbenchSnapshot>,
     /// Optional callback forwarding Settings Workbench commands to `vane-app`.
     pub on_workbench_command: Option<WorkbenchCommandCallback>,
+    /// Optional UI-thread hook receiving the native handle of each newly opened Workbench window.
+    pub on_workbench_window: Option<WorkbenchWindowCallback>,
     /// Optional non-blocking callback invoked whenever the launcher hides (e.g. to release index pipe).
     pub on_hide: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Optional non-blocking callback invoked on every summon (hotkey, wake, tray) so workers can
@@ -475,13 +478,15 @@ fn boot_resident(config: ResidentConfig, cx: &mut App) {
 
     let starts_hidden = config.host.starts_hidden();
     let options = resident_window_options(config.appearance, starts_hidden, cx);
-    let workbench_slot = Rc::new(RefCell::new(WorkbenchWindowSlot::new(
+    let mut workbench = WorkbenchWindowSlot::new(
         config.workbench_initial.unwrap_or(WorkbenchSnapshot {
             appearance: config.appearance,
             ..WorkbenchSnapshot::default()
         }),
         config.on_workbench_command,
-    )));
+    );
+    workbench.set_on_window_opened(config.on_workbench_window);
+    let workbench_slot = Rc::new(RefCell::new(workbench));
     let panel_config = PanelConfig {
         appearance: config.appearance,
         status: config.status,

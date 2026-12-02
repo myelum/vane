@@ -12,6 +12,10 @@ pub const WORKBENCH_WIDTH: Pixels = px(780.0);
 pub const WORKBENCH_HEIGHT: Pixels = px(600.0);
 /// Width of the desktop Workbench navigation rail.
 pub const WORKBENCH_RAIL_WIDTH: Pixels = px(180.0);
+/// Height of the custom Workbench titlebar.
+pub const TITLEBAR_HEIGHT: Pixels = px(36.0);
+/// Width of each Workbench titlebar window-control button (the Windows 11 caption-button width).
+pub const TITLEBAR_CONTROL_WIDTH: Pixels = px(46.0);
 /// Threshold below which the Workbench switches from left rail to compact top tabs.
 pub const WORKBENCH_NARROW_THRESHOLD: Pixels = px(560.0);
 /// Threshold below which the panel switches to compact narrow layout.
