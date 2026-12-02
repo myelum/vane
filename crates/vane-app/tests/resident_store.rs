@@ -11,6 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
+use vane_app::host::startup::{Singleton, WakeRelay, acquire_singleton};
+use vane_app::resident::WakeServer;
 use vane_app::resident::{
     AcquireOutcome, EndpointOwner, TrayBackend, TrayCommand, TrayController, TrayError,
     WAKE_ACK_RESPONSE, WAKE_SHOW_REQUEST, WakeClientConn, WakeCommand, WakeError, WakeListener,
@@ -23,7 +25,7 @@ use vane_app::settings::{
     RebindError, RebindOutcome, SETTINGS_SCHEMA_VERSION, SettingsError, SettingsStore,
     ThemeSetting, WindowsReplaceAction, classify_replace_error,
 };
-use vane_ui::summon::HostCommand;
+use vane_ui::summon::{HostCommand, HostCommander};
 
 // ---------------------------------------------------------------------------
 // Deterministic in-memory WakeTransport for testing races, security & faults
@@ -514,6 +516,151 @@ mod resident_store {
         let outcome = acquire_or_wake(&transport, Duration::from_millis(200), |_| {})
             .expect("stale endpoint should recover cleanly");
         assert!(matches!(outcome, AcquireOutcome::Primary(_)));
+    }
+
+    type AcceptWaits = Arc<Mutex<Vec<Duration>>>;
+
+    /// Listener that records every requested `accept` timeout and blocks until it elapses or shutdown.
+    struct ProbeListener {
+        waits: AcceptWaits,
+        stopped: Arc<(Mutex<bool>, Condvar)>,
+        fail_accepts: bool,
+    }
+
+    impl WakeListener for ProbeListener {
+        type Conn = MemoryConnServerSide;
+
+        fn shutdown_signal(&self) -> Arc<dyn Fn() + Send + Sync> {
+            let stopped = Arc::clone(&self.stopped);
+            Arc::new(move || {
+                *stopped.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                stopped.1.notify_all();
+            })
+        }
+
+        fn accept(&mut self, timeout: Duration) -> Result<Option<Self::Conn>, WakeError> {
+            self.waits
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(timeout);
+            if self.fail_accepts {
+                return Err(WakeError::Io(io::Error::other("probe accept failure")));
+            }
+            let guard = self
+                .stopped
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let _ = self
+                .stopped
+                .1
+                .wait_timeout_while(guard, timeout, |stopped| !*stopped)
+                .unwrap_or_else(PoisonError::into_inner);
+            Ok(None)
+        }
+    }
+
+    fn start_probe_server(fail_accepts: bool) -> Result<(WakeServer, AcceptWaits), WakeError> {
+        let waits = Arc::new(Mutex::new(Vec::new()));
+        let listener = ProbeListener {
+            waits: Arc::clone(&waits),
+            stopped: Arc::new((Mutex::new(false), Condvar::new())),
+            fail_accepts,
+        };
+        let owner = alice_owner();
+        let endpoint = pipe_name_for_user(&owner.user_sid, owner.session_id)?;
+        let server = WakeServer::start(
+            listener,
+            endpoint,
+            owner,
+            Duration::from_millis(100),
+            |_| {},
+        )?;
+        Ok((server, waits))
+    }
+
+    #[test]
+    fn idle_wake_server_blocks_for_at_least_one_second_per_accept() {
+        let (server, waits) = start_probe_server(false).expect("probe server");
+        thread::sleep(Duration::from_millis(250));
+        drop(server);
+        let recorded = waits.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert!(!recorded.is_empty(), "server loop must call accept");
+        assert!(
+            recorded.iter().all(|wait| *wait >= Duration::from_secs(1)),
+            "idle accept must wait >= 1 s so the listener costs <= 1 wakeup/s, got {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn failing_accept_backs_off_instead_of_spinning() {
+        let (server, waits) = start_probe_server(true).expect("probe server");
+        thread::sleep(Duration::from_millis(400));
+        drop(server);
+        let calls = waits.lock().unwrap_or_else(PoisonError::into_inner).len();
+        assert!(
+            calls <= 8,
+            "persistent accept errors must back off, saw {calls} accept calls in 400 ms"
+        );
+    }
+
+    #[test]
+    fn startup_wiring_wakes_existing_primary_and_second_launch_exits_cleanly() {
+        let hub = MemoryHub::new();
+        let owner = alice_owner();
+        let first_relay = WakeRelay::new();
+        let (commander, commands) = HostCommander::channel(4);
+        first_relay.attach(commander);
+
+        let primary_transport = MemoryWakeTransport::new(Arc::clone(&hub), owner.clone());
+        let primary = acquire_singleton(&primary_transport, &first_relay);
+        assert!(!primary.should_exit(), "first launch becomes the resident");
+        assert!(matches!(primary, Singleton::Primary(_)));
+
+        let second_relay = WakeRelay::new();
+        let second_transport = MemoryWakeTransport::new(Arc::clone(&hub), owner);
+        let second = acquire_singleton(&second_transport, &second_relay);
+        assert!(matches!(second, Singleton::WokeExisting));
+        assert!(
+            second.should_exit(),
+            "second launch must exit without a host"
+        );
+
+        let command = commands
+            .recv_blocking()
+            .expect("primary resident receives the wake as a summon command");
+        assert!(matches!(command, HostCommand::Summon { .. }), "{command:?}");
+        assert!(commands.try_recv().is_err(), "exactly one summon per wake");
+
+        drop(primary);
+        let third_transport = MemoryWakeTransport::new(hub, alice_owner());
+        let third = acquire_singleton(&third_transport, &WakeRelay::new());
+        assert!(
+            matches!(third, Singleton::Primary(_)),
+            "primary exit releases the endpoint for the next launch"
+        );
+    }
+
+    #[test]
+    fn wake_arriving_before_resident_ready_is_replayed_on_attach() {
+        let relay = WakeRelay::new();
+        relay.on_wake(WakeCommand::Show);
+        relay.on_wake(WakeCommand::Show);
+        let (commander, commands) = HostCommander::channel(4);
+        relay.attach(commander);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(HostCommand::Summon { .. })
+        ));
+        assert!(
+            commands.try_recv().is_err(),
+            "early wakes coalesce into a single summon"
+        );
+        relay.on_wake(WakeCommand::Show);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(HostCommand::Summon { .. })
+        ));
     }
 
     // ---------------------------------------------------------------------------

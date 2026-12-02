@@ -28,7 +28,11 @@ pub const DEFAULT_SERVER_IO_TIMEOUT: Duration = Duration::from_millis(500);
 
 const MAX_OWNER_SID_LEN: usize = 128;
 const MAX_ACQUIRE_ATTEMPTS: usize = 3;
-const ACCEPT_POLL_SLICE: Duration = Duration::from_millis(50);
+/// Idle blocking wait per `accept` call (shutdown wakes it early), keeping the listener at far
+/// below one wakeup per second.
+const ACCEPT_IDLE_WAIT: Duration = Duration::from_secs(30);
+/// Pause after a failed `accept` so a persistent OS error can never spin a CPU core.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(250);
 
 /// Security identity of the local user and desktop session owning a wake endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,13 +285,14 @@ fn run_wake_server_loop<L, F>(
     F: FnMut(WakeCommand),
 {
     while running.load(Ordering::Acquire) {
-        match listener.accept(ACCEPT_POLL_SLICE) {
+        match listener.accept(ACCEPT_IDLE_WAIT) {
             Ok(Some(mut conn)) => {
                 serve_accepted_conn(&mut conn, expected_owner, io_timeout, on_wake)
             }
             Ok(None) => {}
             Err(error) if running.load(Ordering::Acquire) => {
                 tracing::warn!(%error, "wake listener accept failed");
+                thread::sleep(ACCEPT_ERROR_BACKOFF);
             }
             Err(_) => {}
         }

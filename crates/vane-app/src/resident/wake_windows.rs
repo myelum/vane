@@ -39,6 +39,7 @@ use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
     PROCESS_QUERY_LIMITED_INFORMATION, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 use super::wake::{
     EndpointOwner, WakeClientConn, WakeError, WakeListener, WakeServerConn, WakeTransport,
@@ -286,11 +287,29 @@ impl WakeClientConn for WindowsWakeClient {
     }
 
     fn write_request(&mut self, frame: &[u8], timeout: Duration) -> Result<(), WakeError> {
+        self.grant_foreground_to_server();
         overlapped_write_all(self.pipe.as_raw_handle(), frame, timeout)
     }
 
     fn read_ack(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, WakeError> {
         overlapped_read(self.pipe.as_raw_handle(), buf, timeout)
+    }
+}
+
+impl WindowsWakeClient {
+    /// Let the primary instance take foreground focus: this freshly launched process holds the
+    /// foreground right, while the idle resident does not and would otherwise only flash.
+    fn grant_foreground_to_server(&self) {
+        let mut server_pid = 0u32;
+        // SAFETY: `self.pipe` is an open named-pipe client handle.
+        let queried =
+            unsafe { GetNamedPipeServerProcessId(self.pipe.as_raw_handle(), &raw mut server_pid) };
+        if queried != 0 {
+            // SAFETY: Plain Win32 call; a failure only means the primary may not foreground itself.
+            unsafe {
+                let _ = AllowSetForegroundWindow(server_pid);
+            }
+        }
     }
 }
 

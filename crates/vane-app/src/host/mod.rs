@@ -4,6 +4,7 @@
 //! never holds locks or blocks on search/calc), and optional non-blocking telemetry output.
 
 pub mod focus;
+pub mod startup;
 #[cfg(windows)]
 pub mod windows;
 pub mod wiring;
@@ -75,6 +76,22 @@ impl Default for ResidentOptions {
 
 /// Boot Vane's pre-created hidden frameless resident window hosting `Panel` + `SearchCoordinator`.
 pub fn launch_resident(options: ResidentOptions) {
+    launch_resident_with(options, startup::acquire_platform_singleton, run_resident);
+}
+
+/// Launch with injectable singleton acquisition and GPUI runner (seam for startup tests).
+pub fn launch_resident_with<A, R>(options: ResidentOptions, acquire: A, run: R)
+where
+    A: FnOnce(&Arc<startup::WakeRelay>) -> startup::Singleton,
+    R: FnOnce(ResidentConfig),
+{
+    let relay = startup::WakeRelay::new();
+    let singleton = acquire(&relay);
+    if singleton.should_exit() {
+        return;
+    }
+    let _wake_guard = singleton;
+
     let started_at = Instant::now();
     if options.trace_stderr {
         install_stderr_telemetry_subscriber();
@@ -132,6 +149,7 @@ pub fn launch_resident(options: ResidentOptions) {
         on_workbench_command: Some(on_workbench_command),
         on_hide: Some(on_hide),
         on_ready: Some(Box::new(move |commander, updater, native_handle| {
+            relay.attach(commander.clone());
             boot_resident_workers(ResidentWorkerBoot {
                 controller,
                 host: host_for_ready,
@@ -152,7 +170,7 @@ pub fn launch_resident(options: ResidentOptions) {
         })),
     };
 
-    run_resident(config);
+    run(config);
 }
 
 struct ResidentWorkerBoot {
@@ -611,10 +629,24 @@ fn install_stderr_telemetry_subscriber() {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use super::build_telemetry_subscriber;
+    use super::startup::Singleton;
+    use super::{ResidentOptions, build_telemetry_subscriber, launch_resident_with};
+
+    #[test]
+    fn second_launch_never_starts_the_resident_host() {
+        for outcome in [Singleton::WokeExisting, Singleton::Unresponsive] {
+            let ran = Cell::new(false);
+            launch_resident_with(ResidentOptions::default(), |_| outcome, |_| ran.set(true));
+            assert!(
+                !ran.get(),
+                "an existing instance must be woken instead of starting a duplicate host"
+            );
+        }
+    }
 
     #[test]
     fn telemetry_subscriber_flushes_vane_events_on_background_writer() {
