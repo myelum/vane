@@ -81,13 +81,21 @@ impl SearchProvider for CatalogProvider {
         }
         emit(SearchPatch::Windows(open_windows));
     }
+
+    fn on_summon(&self) {
+        self.windows.request_refresh();
+    }
 }
+
+/// Callback fired on the worker thread after each published snapshot, outside the state lock.
+pub(crate) type PublishListener = Arc<dyn Fn() + Send + Sync>;
 
 struct SnapshotState<T> {
     entries: Arc<[T]>,
     generation: u64,
     refresh_requested: bool,
     shutdown: bool,
+    on_publish: Option<PublishListener>,
 }
 
 /// Shared background snapshot cache executed on a dedicated owned worker thread.
@@ -108,6 +116,7 @@ impl<T: Send + Sync + 'static> BackgroundSnapshot<T> {
             generation: 0,
             refresh_requested: false,
             shutdown: false,
+            on_publish: None,
         }));
         let notify = Arc::new(Condvar::new());
         let worker_state = Arc::clone(&state);
@@ -120,6 +129,11 @@ impl<T: Send + Sync + 'static> BackgroundSnapshot<T> {
             notify,
             worker: Some(worker),
         })
+    }
+
+    /// Register the callback fired after every published snapshot (replaces any previous one).
+    pub(crate) fn set_publish_listener(&self, listener: PublishListener) {
+        lock_unpoisoned(&self.state).on_publish = Some(listener);
     }
 
     /// Signal the background worker to refresh without blocking the caller.
@@ -191,7 +205,12 @@ fn run_snapshot_worker<T>(
         }
         guard.entries = Arc::from(next_entries);
         guard.generation = guard.generation.saturating_add(1);
+        let listener = guard.on_publish.clone();
         cv.notify_all();
+        drop(guard);
+        if let Some(listener) = listener {
+            listener();
+        }
     }
 }
 

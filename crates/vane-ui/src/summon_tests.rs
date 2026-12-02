@@ -612,3 +612,35 @@ fn summon_monitor_centering_handles_dpi_scales_negative_coords_and_clamping() {
         }
     );
 }
+
+#[gpui_kit::test]
+fn summon_invokes_on_summon_callback_once_per_show_and_never_on_hide(cx: &mut TestAppContext) {
+    let app = open_summon_harness(cx, acrylic_supported_appearance(), standard_monitor());
+    let summons = Arc::new(Mutex::new(0usize));
+    let counter = Arc::clone(&summons);
+    app.controller
+        .borrow_mut()
+        .set_on_summon(Some(Arc::new(move || {
+            *counter.lock().expect("summon counter") += 1;
+        })));
+    let count = || *summons.lock().expect("summon counter");
+
+    app.send(
+        HostCommand::ToggleSummon {
+            received_at: Instant::now(),
+        },
+        cx,
+    );
+    assert_eq!(count(), 1, "toggle-show must notify the resident workers");
+
+    app.send(HostCommand::Dismiss, cx);
+    assert_eq!(count(), 1, "hiding must not trigger a summon refresh");
+
+    app.send(
+        HostCommand::Summon {
+            received_at: Instant::now(),
+        },
+        cx,
+    );
+    assert_eq!(count(), 2, "wake-driven summon must notify as well");
+}

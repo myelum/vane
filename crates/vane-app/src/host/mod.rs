@@ -6,6 +6,8 @@
 pub mod focus;
 mod search_pump;
 pub mod startup;
+pub mod trim;
+pub mod visibility;
 #[cfg(windows)]
 pub mod windows;
 pub mod wiring;
@@ -40,9 +42,10 @@ use crate::settings::FallbackHotkeyRegistrar;
 #[cfg(windows)]
 use crate::settings::UnavailableHotkeyRegistrar;
 use crate::settings::{HotkeyRegistrar, LaunchSettings, SettingsController, SettingsStore};
+use visibility::VisibilityHooks;
 use wiring::{
-    ResidentSearchProvider, SearchMsg, SettingsMsg, SettingsPumpDeps, effective_roots,
-    run_dispatch_pump, run_preview_pump, run_search_pump, run_settings_pump,
+    ResidentSearchProvider, SearchMsg, SettingsMsg, SettingsPumpDeps, catalog_refresh_notifier,
+    effective_roots, run_dispatch_pump, run_preview_pump, run_search_pump, run_settings_pump,
 };
 
 const ACTION_CHANNEL_CAPACITY: usize = 16;
@@ -97,7 +100,15 @@ where
     if options.trace_stderr {
         install_stderr_telemetry_subscriber();
     }
+    run(build_resident_config(options, relay, started_at));
+}
 
+/// Assemble the resident window config: UI callbacks, worker channels and the deferred worker boot.
+fn build_resident_config(
+    options: ResidentOptions,
+    relay: Arc<startup::WakeRelay>,
+    started_at: Instant,
+) -> ResidentConfig {
     let host = create_platform_host();
     let accessibility = host.system_accessibility();
     let controller = load_initial_settings(options, accessibility);
@@ -116,10 +127,8 @@ where
             scope,
         });
     });
-    let hide_search_tx = search_tx.clone();
-    let on_hide: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        let _ = hide_search_tx.try_send(SearchMsg::PanelHidden);
-    });
+    let hooks = VisibilityHooks::new(&search_tx);
+    let (on_hide, on_summon) = (Arc::clone(&hooks.on_hide), Arc::clone(&hooks.on_summon));
 
     let (preview_tx, preview_rx) = mpsc::sync_channel::<PreviewRequest>(PREVIEW_CHANNEL_CAPACITY);
     let on_preview_request: PreviewRequestCallback = Arc::new(move |request| {
@@ -137,7 +146,7 @@ where
     });
 
     let host_for_ready = Arc::clone(&host);
-    let config = ResidentConfig {
+    ResidentConfig {
         host,
         appearance,
         status: PanelStatus::Ready,
@@ -149,8 +158,10 @@ where
         workbench_initial: Some(workbench_initial),
         on_workbench_command: Some(on_workbench_command),
         on_hide: Some(on_hide),
+        on_summon: Some(on_summon),
         on_ready: Some(Box::new(move |commander, updater, native_handle| {
             relay.attach(commander.clone());
+            hooks.schedule_ready_trim();
             boot_resident_workers(ResidentWorkerBoot {
                 controller,
                 host: host_for_ready,
@@ -169,9 +180,7 @@ where
                 started_at,
             });
         })),
-    };
-
-    run(config);
+    }
 }
 
 struct ResidentWorkerBoot {
@@ -207,6 +216,7 @@ fn boot_resident_workers(boot: ResidentWorkerBoot) {
         if boot.native_handle.0 != 0 {
             catalog.exclude_window(WindowId(boot.native_handle.0 as u64));
         }
+        catalog.set_refresh_listener(catalog_refresh_notifier(&boot.search_tx));
         catalog.request_refresh();
     }
 

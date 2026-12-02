@@ -109,10 +109,20 @@ impl Panel {
         true
     }
 
-    /// Invalidate in-flight preview work and release all held preview buffers immediately on hide.
+    /// Invalidate in-flight work and release preview buffers and search rows immediately on hide.
+    ///
+    /// Bumping the revision makes any straggling update from the closed session stale, so a
+    /// hidden launcher never repopulates and its resident footprint cannot grow while idle.
     pub fn on_hide(&mut self, cx: &mut Context<Self>) {
         self.drawer = None;
         self.preview_open_narrow = false;
+        self.found = Found::default();
+        self.results = Results::default();
+        self.entries = Vec::new();
+        self.list_state.reset(0);
+        self.selected_slot = 0;
+        self.answer_revision = None;
+        self.revision = self.revision.next();
         self.preview_data = None;
         self.preview_target = None;
         self.preview_revision = self.preview_revision.next();

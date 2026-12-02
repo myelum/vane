@@ -3,16 +3,19 @@
 //! Keeps provider and `fend-core` evaluation off the UI thread, drops stale older-revision
 //! replies cleanly, and recomposes cached rows on scope switches without re-searching.
 
-use std::collections::VecDeque;
 use std::io;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use vane_core::instant::{self, EvalOutcome};
 use vane_core::query::{self, Intent, QueryKey, Revision, Scope};
 use vane_core::rank::{ContentSummary, Found, Item, Results, compose, count as scope_count_for};
+
+mod queue;
+
+use queue::{BatchQueue, LatestSlot};
 
 /// Default maximum number of unread batches retained in the bounded delivery queue.
 pub const DEFAULT_QUEUE_CAPACITY: usize = 64;
@@ -67,6 +70,9 @@ pub struct SearchBatch {
 pub trait SearchProvider: Send + Sync + 'static {
     /// Stream zero or more `SearchPatch` updates for `intent`, stopping promptly when `cancel` is set.
     fn search(&self, intent: &Intent, cancel: &AtomicBool, emit: &mut dyn FnMut(SearchPatch));
+
+    /// Launcher summoned: start any non-blocking refresh of slow-changing sources.
+    fn on_summon(&self) {}
 }
 
 /// Cloneable sender handle for streaming revision-tagged batches into the bounded queue.
@@ -79,187 +85,6 @@ impl BatchSender {
     /// Push `batch` into the bounded queue, dropping stale revisions automatically.
     pub fn send(&self, batch: SearchBatch) {
         self.queue.push(batch);
-    }
-}
-
-struct SlotInner<T> {
-    pending: Option<T>,
-    shutdown: bool,
-}
-
-/// Capacity-1 latest-wins slot replacing any unstarted job whenever a newer revision arrives.
-struct LatestSlot<T> {
-    inner: Mutex<SlotInner<T>>,
-    ready: Condvar,
-}
-
-impl<T> LatestSlot<T> {
-    fn new() -> Self {
-        Self {
-            inner: Mutex::new(SlotInner {
-                pending: None,
-                shutdown: false,
-            }),
-            ready: Condvar::new(),
-        }
-    }
-
-    fn replace(&self, job: T) {
-        let mut guard = lock_unpoisoned(&self.inner);
-        guard.pending = Some(job);
-        self.ready.notify_one();
-    }
-
-    fn take_blocking(&self) -> Option<T> {
-        let mut guard = lock_unpoisoned(&self.inner);
-        loop {
-            if let Some(job) = guard.pending.take() {
-                return Some(job);
-            }
-            if guard.shutdown {
-                return None;
-            }
-            guard = wait_unpoisoned(&self.ready, guard);
-        }
-    }
-
-    fn shutdown(&self) {
-        let mut guard = lock_unpoisoned(&self.inner);
-        guard.shutdown = true;
-        guard.pending = None;
-        self.ready.notify_all();
-    }
-}
-
-struct QueueInner {
-    patches: VecDeque<SearchBatch>,
-    pending_answer: Option<SearchBatch>,
-    pending_provider_done: Option<Revision>,
-    highest_revision: Revision,
-    closed: bool,
-}
-
-impl QueueInner {
-    fn reset_for_revision(&mut self, revision: Revision) {
-        self.highest_revision = revision;
-        self.patches.clear();
-        self.pending_answer = None;
-        self.pending_provider_done = None;
-    }
-
-    fn pop_next(&mut self) -> Option<SearchBatch> {
-        if let Some(batch) = self.patches.pop_front() {
-            return Some(batch);
-        }
-        if let Some(answer) = self.pending_answer.take() {
-            return Some(answer);
-        }
-        self.pending_provider_done
-            .take()
-            .map(|revision| SearchBatch {
-                revision,
-                update: SearchUpdate::ProviderDone,
-            })
-    }
-}
-
-/// Bounded latest-revision inbox that drops stale revisions and never blocks senders.
-///
-/// Patch bursts evict the oldest unread patch once full, while calculator answers and
-/// provider-completion markers occupy dedicated O(1) slots so overflow never stalls settling.
-struct BatchQueue {
-    inner: Mutex<QueueInner>,
-    ready: Condvar,
-    capacity: usize,
-}
-
-impl BatchQueue {
-    fn new(capacity: usize) -> Self {
-        Self {
-            inner: Mutex::new(QueueInner {
-                patches: VecDeque::with_capacity(capacity.min(DEFAULT_QUEUE_CAPACITY)),
-                pending_answer: None,
-                pending_provider_done: None,
-                highest_revision: Revision(0),
-                closed: false,
-            }),
-            ready: Condvar::new(),
-            capacity: capacity.max(1),
-        }
-    }
-
-    fn advance_revision(&self, revision: Revision) {
-        let mut guard = lock_unpoisoned(&self.inner);
-        if revision > guard.highest_revision {
-            guard.reset_for_revision(revision);
-        }
-    }
-
-    fn push(&self, batch: SearchBatch) {
-        let mut guard = lock_unpoisoned(&self.inner);
-        if guard.closed || batch.revision < guard.highest_revision {
-            return;
-        }
-        if batch.revision > guard.highest_revision {
-            guard.reset_for_revision(batch.revision);
-        }
-        match batch.update {
-            SearchUpdate::Patch(_) => {
-                if guard.patches.len() >= self.capacity {
-                    let _ = guard.patches.pop_front();
-                }
-                guard.patches.push_back(batch);
-            }
-            SearchUpdate::Answer(_) => {
-                guard.pending_answer = Some(batch);
-            }
-            SearchUpdate::ProviderDone => {
-                guard.pending_provider_done = Some(batch.revision);
-            }
-        }
-        self.ready.notify_one();
-    }
-
-    fn try_drain(&self) -> Vec<SearchBatch> {
-        let mut guard = lock_unpoisoned(&self.inner);
-        let extra = usize::from(guard.pending_answer.is_some())
-            + usize::from(guard.pending_provider_done.is_some());
-        let mut drained = Vec::with_capacity(guard.patches.len() + extra);
-        drained.extend(guard.patches.drain(..));
-        if let Some(answer) = guard.pending_answer.take() {
-            drained.push(answer);
-        }
-        if let Some(revision) = guard.pending_provider_done.take() {
-            drained.push(SearchBatch {
-                revision,
-                update: SearchUpdate::ProviderDone,
-            });
-        }
-        drained
-    }
-
-    fn recv_timeout(&self, timeout: Duration) -> Option<SearchBatch> {
-        let deadline = Instant::now() + timeout;
-        let mut guard = lock_unpoisoned(&self.inner);
-        loop {
-            if let Some(batch) = guard.pop_next() {
-                return Some(batch);
-            }
-            if guard.closed {
-                return None;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return None;
-            }
-            guard = wait_timeout_unpoisoned(&self.ready, guard, remaining);
-        }
-    }
-
-    fn close(&self) {
-        let mut guard = lock_unpoisoned(&self.inner);
-        guard.closed = true;
-        self.ready.notify_all();
     }
 }
 
@@ -396,6 +221,20 @@ impl SearchCoordinator {
         if self.active_key.is_some() {
             self.start_new_revision();
         }
+    }
+
+    /// Drop every cached row and in-flight search so a hidden launcher retains nothing.
+    ///
+    /// The next [`SearchCoordinator::submit`] always searches again, even for the same query.
+    pub fn clear(&mut self) {
+        self.search_cancel.store(true, Ordering::Release);
+        self.calc_cancel.store(true, Ordering::Release);
+        self.reset_results();
+        self.raw_query = String::new();
+        self.active_intent = Intent::Browse;
+        self.active_key = None;
+        self.provider_done = true;
+        self.calc_done = true;
     }
 
     /// Switch the active scope for the current raw query.
@@ -536,16 +375,20 @@ impl SearchCoordinator {
         scope_count_for(&self.cached_found, &self.active_intent, scope)
     }
 
-    fn start_new_revision(&mut self) {
-        self.search_cancel.store(true, Ordering::Release);
-        self.calc_cancel.store(true, Ordering::Release);
-
+    /// Bump both revisions and drop every cached row so in-flight batches become stale.
+    fn reset_results(&mut self) {
         self.data_revision = self.data_revision.next();
         self.view_revision = self.view_revision.next();
         self.cached_found = Found::default();
         self.results = Results::default();
         self.calc_outcome = None;
         self.batches.advance_revision(self.data_revision);
+    }
+
+    fn start_new_revision(&mut self) {
+        self.search_cancel.store(true, Ordering::Release);
+        self.calc_cancel.store(true, Ordering::Release);
+        self.reset_results();
 
         self.dispatch_provider_job();
         self.dispatch_calc_job();
@@ -696,24 +539,6 @@ fn apply_patch(found: &mut Found, patch: SearchPatch) {
     }
 }
 
-fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn wait_unpoisoned<'a, T>(condvar: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
-    condvar.wait(guard).unwrap_or_else(PoisonError::into_inner)
-}
-
-fn wait_timeout_unpoisoned<'a, T>(
-    condvar: &Condvar,
-    guard: MutexGuard<'a, T>,
-    timeout: Duration,
-) -> MutexGuard<'a, T> {
-    condvar
-        .wait_timeout(guard, timeout)
-        .map_or_else(|poison| poison.into_inner().0, |(guard, _)| guard)
-}
-
 #[cfg(test)]
 mod rank_and_calc {
     use std::path::PathBuf;
@@ -809,6 +634,39 @@ mod rank_and_calc {
                 target: Target::Path(PathBuf::from("workspace/notes")),
             },
         ]
+    }
+
+    #[test]
+    fn clear_releases_cached_rows_and_forces_the_next_identical_query_to_search_again() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut coordinator = SearchCoordinator::new(Arc::new(FixtureProvider {
+            candidates: sample_candidates(),
+            calls: Arc::clone(&calls),
+        }))
+        .expect("coordinator");
+        coordinator.submit("notes", Scope::All);
+        assert!(coordinator.wait_settled(Duration::from_secs(2)));
+        assert!(!coordinator.results().is_empty());
+        assert!(!coordinator.found().apps.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        coordinator.clear();
+        assert!(coordinator.results().is_empty(), "composed rows released");
+        assert_eq!(
+            coordinator.found(),
+            &vane_core::rank::Found::default(),
+            "unscoped rows released"
+        );
+        assert!(coordinator.is_settled(), "no search stays in flight");
+
+        coordinator.submit("notes", Scope::All);
+        assert!(coordinator.wait_settled(Duration::from_secs(2)));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "a cleared coordinator must search again instead of recomposing empty rows"
+        );
+        assert!(!coordinator.results().is_empty());
     }
 
     #[test]

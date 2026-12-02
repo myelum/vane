@@ -207,6 +207,9 @@ pub struct ResidentConfig {
     pub on_workbench_command: Option<WorkbenchCommandCallback>,
     /// Optional non-blocking callback invoked whenever the launcher hides (e.g. to release index pipe).
     pub on_hide: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Optional non-blocking callback invoked on every summon (hotkey, wake, tray) so workers can
+    /// refresh slow-changing catalogs off the UI thread.
+    pub on_summon: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Optional hook run after the hidden window is created to attach OS hotkeys/workers.
     pub on_ready: Option<ReadyCallback>,
 }
@@ -245,6 +248,7 @@ pub struct SummonController {
     last_target_rect: Option<RectPx>,
     hotkey_status: Option<HotkeyRegistration>,
     on_hide: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_summon: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl SummonController {
@@ -271,7 +275,13 @@ impl SummonController {
             last_target_rect: None,
             hotkey_status: None,
             on_hide,
+            on_summon: None,
         }
+    }
+
+    /// Install (or clear) the non-blocking callback invoked on every summon transition.
+    pub fn set_on_summon(&mut self, on_summon: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.on_summon = on_summon;
     }
 
     /// `true` while the resident window is currently shown.
@@ -405,6 +415,9 @@ impl SummonController {
                 f32::from(metrics::HEIGHT),
             )
         });
+        if let Some(on_summon) = &self.on_summon {
+            on_summon();
+        }
         panel.update(cx, |panel, cx| panel.prepare_summon(window, cx));
         let outcome = self.host.show_and_focus(self.handle, target);
         self.visible = true;
@@ -504,6 +517,7 @@ fn boot_resident(config: ResidentConfig, cx: &mut App) {
             host: config.host,
             workbench: workbench_slot,
             on_hide: config.on_hide,
+            on_summon: config.on_summon,
             on_ready: config.on_ready,
         },
         cx,
@@ -516,6 +530,7 @@ struct ResidentWireArgs {
     host: Arc<dyn WindowHost>,
     workbench: Rc<RefCell<WorkbenchWindowSlot>>,
     on_hide: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_summon: Option<Arc<dyn Fn() + Send + Sync>>,
     on_ready: Option<ReadyCallback>,
 }
 
@@ -526,6 +541,7 @@ fn wire_resident_channels(args: ResidentWireArgs, cx: &mut App) {
         host,
         workbench,
         on_hide,
+        on_summon,
         on_ready,
     } = args;
     let native = window
@@ -542,11 +558,13 @@ fn wire_resident_channels(args: ResidentWireArgs, cx: &mut App) {
         Arc::clone(&host),
         on_hide,
     )));
+    controller.borrow_mut().set_on_summon(on_summon);
     let dismiss_controller = Rc::clone(&controller);
     let open_workbench = Rc::clone(&workbench);
-    cx.subscribe(&panel, move |_, event: &PanelEvent, cx| match event {
+    cx.subscribe(&panel, move |panel, event: &PanelEvent, cx| match event {
         PanelEvent::Dismiss => dismiss_controller.borrow_mut().schedule_dismiss(cx),
         PanelEvent::OpenSettings => {
+            panel.update(cx, |panel, cx| panel.on_hide(cx));
             dismiss_controller.borrow_mut().schedule_dismiss(cx);
             open_workbench.borrow_mut().open_or_focus(cx);
         }

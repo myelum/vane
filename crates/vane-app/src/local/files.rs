@@ -304,6 +304,9 @@ impl LocalFiles {
             cancelled: acc.cancelled,
         };
         if !acc.cancelled {
+            // Vec doubling can leave up to half the buffer unused; the cache lives for the whole
+            // hidden lifetime, so give that slack back before publishing it.
+            acc.entries.shrink_to_fit();
             let mut cache = self.cache.write().unwrap_or_else(PoisonError::into_inner);
             cache.entries = acc.entries;
             cache.bytes = acc.used_bytes;

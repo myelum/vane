@@ -32,7 +32,7 @@ use crate::preview::PreviewLoader;
 use crate::search::{SearchPatch, SearchProvider};
 use crate::settings::{HotkeyRegistrar, ProviderToggles, SettingsController, SettingsEffects};
 
-pub use super::search_pump::{SearchMsg, run_search_pump};
+pub use super::search_pump::{SearchMsg, catalog_refresh_notifier, run_search_pump};
 
 /// Background message delivered to the resident settings pump.
 #[derive(Debug, Clone)]
@@ -145,6 +145,12 @@ impl SearchProvider for ResidentSearchProvider {
                 });
             }
             Intent::Browse | Intent::Calculate { .. } => {}
+        }
+    }
+
+    fn on_summon(&self) {
+        if self.current_toggles().windows {
+            self.windows.request_refresh();
         }
     }
 }

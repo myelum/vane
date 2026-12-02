@@ -348,6 +348,11 @@ impl WindowCatalog {
         self.cache.request_refresh();
     }
 
+    /// Register a non-blocking callback invoked on the worker thread after each published snapshot.
+    pub fn set_refresh_listener(&self, listener: Arc<dyn Fn() + Send + Sync>) {
+        self.cache.set_publish_listener(listener);
+    }
+
     /// Trigger a snapshot refresh and wait up to `timeout` for the new snapshot to publish.
     pub fn refresh_blocking(&self, timeout: Duration) -> bool {
         self.cache.refresh_blocking(timeout)

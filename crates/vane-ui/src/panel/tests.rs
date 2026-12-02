@@ -694,3 +694,36 @@ fn scope_tab_counts_populate_and_update_as_results_arrive(cx: &mut TestAppContex
     assert_eq!(label(Scope::Actions), Some(full.actions.len().to_string()));
     assert_ne!(label(Scope::Files).as_deref(), Some("0"));
 }
+
+#[gpui_kit::test]
+fn hiding_releases_search_rows_and_drops_late_results_for_the_closed_session(
+    cx: &mut TestAppContext,
+) {
+    let app = open_panel(cx, ThemeChoice::Dark, metrics::WIDTH, metrics::HEIGHT);
+    app.type_text("notes", cx);
+    let rev = app.revision(cx);
+    let found = rank_candidates("notes", &sample_candidates(), &[], SOURCE_CAP);
+    deliver_results(&app, rev, &found, cx);
+    assert!(app.read(cx, |panel, _| !panel.results().is_empty()));
+    assert_eq!(
+        app.read(cx, |panel, _| panel.scope_count_label(Scope::Apps)),
+        Some(found.apps.len().to_string())
+    );
+
+    app.update(cx, |panel, _, cx| panel.on_hide(cx));
+    assert!(
+        app.read(cx, |panel, _| panel.results().is_empty()),
+        "hiding must release the composed result rows"
+    );
+    assert_eq!(
+        app.read(cx, |panel, _| panel.scope_count_label(Scope::Apps)),
+        Some("0".to_owned()),
+        "hiding must release the unscoped rows behind the scope counters"
+    );
+
+    deliver_results(&app, rev, &found, cx);
+    assert!(
+        app.read(cx, |panel, _| panel.results().is_empty()),
+        "a straggling update from the closed session must not repopulate the hidden panel"
+    );
+}
