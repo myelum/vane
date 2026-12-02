@@ -12,7 +12,9 @@ mod wake_windows;
 
 #[cfg(windows)]
 pub use tray::WindowsTray;
-pub use tray::{TrayBackend, TrayCommand, TrayController, TrayError};
+pub use tray::{
+    TrayBackend, TrayCommand, TrayController, TrayError, run_modal_menu_without_borrow,
+};
 pub use wake::{
     AcquireOutcome, DEFAULT_SERVER_IO_TIMEOUT, DEFAULT_WAKE_ACK_TIMEOUT, EndpointOwner,
     MAX_WAKE_FRAME_BYTES, WAKE_ACK_RESPONSE, WAKE_SHOW_REQUEST, WakeClientConn, WakeCommand,

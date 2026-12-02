@@ -194,7 +194,7 @@ impl ActionDispatcher {
         match action {
             ActionId::Open => self.dispatch_open(target),
             ActionId::Launch => self.dispatch_launch(target),
-            ActionId::SwitchWindow => self.dispatch_switch_window(id),
+            ActionId::SwitchWindow => self.dispatch_switch_window(id, target),
             ActionId::RunCommand => match target {
                 Target::Command(cmd) => Ok(DispatchOutcome::Command(*cmd)),
                 _ => Err(DispatchError::InvalidActionForTarget { action }),
@@ -235,13 +235,19 @@ impl ActionDispatcher {
     fn dispatch_switch_window(
         &self,
         id: &vane_core::query::TargetId,
+        target: &Target,
     ) -> Result<DispatchOutcome, DispatchError> {
+        let Target::Window(window_target) = target else {
+            return Err(DispatchError::InvalidActionForTarget {
+                action: ActionId::SwitchWindow,
+            });
+        };
         let Some(catalog) = &self.windows else {
             return Err(DispatchError::WindowSwitch(SwitchError::UnknownTarget(
                 id.clone(),
             )));
         };
-        catalog.switch_by_id(id)?;
+        catalog.switch_target(window_target)?;
         Ok(DispatchOutcome::Dismiss)
     }
 

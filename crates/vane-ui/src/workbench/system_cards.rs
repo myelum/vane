@@ -21,7 +21,7 @@ pub(super) fn render_hotkey_card(
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
     let palette = VaneTheme::get(cx).palette;
-    let active = wb.state.active_hotkey.clone();
+    let active = wb.state.active_hotkey.as_deref();
     let presets: Vec<AnyElement> = HOTKEY_PRESETS
         .iter()
         .enumerate()
@@ -31,7 +31,8 @@ pub(super) fn render_hotkey_card(
                 1 => "workbench-hotkey-preset-1",
                 _ => "workbench-hotkey-preset-2",
             };
-            choice_button(id, chord, active.eq_ignore_ascii_case(chord), &palette)
+            let selected = active.is_some_and(|current| current.eq_ignore_ascii_case(chord));
+            choice_button(id, chord, selected, &palette)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.request_rebind(chord.to_owned(), cx);
                 }))
@@ -40,36 +41,7 @@ pub(super) fn render_hotkey_card(
         })
         .collect();
 
-    let current_row = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .child(
-            div()
-                .text_size(metrics::TEXT_SMALL)
-                .text_color(palette.muted)
-                .child(l10n::text("workbench-hotkey-current")),
-        )
-        .child(
-            div()
-                .id("workbench-active-hotkey")
-                .role(Role::Status)
-                .aria_label(SharedString::from(active.clone()))
-                .px(px(10.0))
-                .py(px(4.0))
-                .rounded(metrics::RADIUS_SM)
-                .bg(palette.amber_wash)
-                .border_1()
-                .border_color(palette.amber)
-                .text_size(metrics::TEXT_SMALL)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette.text)
-                .child(active)
-                .test_support(),
-        );
-
+    let current_row = render_active_hotkey_row(active, &palette);
     let custom_row = render_custom_hotkey_row(wb, narrow, &palette, cx);
     let feedback = render_hotkey_feedback(&wb.state.hotkey_feedback, &palette);
 
@@ -92,6 +64,54 @@ pub(super) fn render_hotkey_card(
     .children(feedback)
     .test_support()
     .into_any_element()
+}
+
+fn render_active_hotkey_row(active: Option<&str>, palette: &Palette) -> AnyElement {
+    let (badge_label, badge_bg, badge_border, badge_text) = match active {
+        Some(chord) => (
+            chord.to_owned(),
+            palette.amber_wash,
+            palette.amber,
+            palette.text,
+        ),
+        None => (
+            l10n::text("workbench-hotkey-unavailable"),
+            palette.danger_wash,
+            palette.danger,
+            palette.danger,
+        ),
+    };
+
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .text_size(metrics::TEXT_SMALL)
+                .text_color(palette.muted)
+                .child(l10n::text("workbench-hotkey-current")),
+        )
+        .child(
+            div()
+                .id("workbench-active-hotkey")
+                .role(Role::Status)
+                .aria_label(SharedString::from(badge_label.clone()))
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(metrics::RADIUS_SM)
+                .bg(badge_bg)
+                .border_1()
+                .border_color(badge_border)
+                .text_size(metrics::TEXT_SMALL)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(badge_text)
+                .child(badge_label)
+                .test_support(),
+        )
+        .into_any_element()
 }
 
 fn render_custom_hotkey_row(
@@ -297,10 +317,20 @@ fn render_hotkey_feedback(
             kept,
             detail,
         } => {
-            let msg = l10n::format(
-                "workbench-hotkey-failed",
-                &[("attempted", attempted), ("kept", kept), ("detail", detail)],
-            );
+            let msg = match kept {
+                Some(active_chord) => l10n::format(
+                    "workbench-hotkey-failed",
+                    &[
+                        ("attempted", attempted),
+                        ("kept", active_chord),
+                        ("detail", detail),
+                    ],
+                ),
+                None => l10n::format(
+                    "workbench-hotkey-failed-none",
+                    &[("attempted", attempted), ("detail", detail)],
+                ),
+            };
             Some(feedback_box(
                 msg,
                 palette.danger_wash,
@@ -348,6 +378,9 @@ fn format_index_status(
     palette: &Palette,
 ) -> (String, Option<String>, Hsla) {
     match status {
+        WorkbenchIndexStatus::Checking => {
+            (l10n::text("workbench-index-checking"), None, palette.muted)
+        }
         WorkbenchIndexStatus::Online {
             files,
             building,

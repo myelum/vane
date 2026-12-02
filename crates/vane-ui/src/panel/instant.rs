@@ -12,22 +12,48 @@ use gpui_kit::{
     TestSupportExt, div, px,
 };
 use vane_core::instant::{AlternateKind, Answer, AnswerKind};
+use vane_core::query::Revision;
 
 use super::Panel;
 use crate::l10n;
 use crate::theme::{Palette, metrics};
 
+/// Display state for the rendered instant answer card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AnswerCardState {
+    pub revision: Revision,
+    pub selected: bool,
+    pub superseded: bool,
+}
+
+/// Rendered instant answer snapshot verified on click/double-click.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct AnswerClickTarget {
+    pub revision: Revision,
+    pub input: String,
+    pub result: String,
+}
+
 /// Render the instant answer row/card at slot 0 of the result list.
 pub(super) fn render_answer_card(
     entity: Entity<Panel>,
     answer: &Answer,
-    selected: bool,
-    superseded: bool,
+    state: AnswerCardState,
     palette: &Palette,
     cx: &App,
 ) -> AnyElement {
+    let AnswerCardState {
+        revision,
+        selected,
+        superseded,
+    } = state;
     let mono_font = KitTheme::global(cx).mono_font_family.clone();
     let spoken = format!("{} = {}", answer.input, answer.result);
+    let click_target = AnswerClickTarget {
+        revision,
+        input: answer.input.clone(),
+        result: answer.result.clone(),
+    };
     let hover = palette.hover;
     let hint = if superseded {
         l10n::text("answer-superseded-hint")
@@ -56,8 +82,9 @@ pub(super) fn render_answer_card(
         .when(superseded, |card| card.opacity(0.55))
         .cursor_pointer()
         .on_click(move |event: &ClickEvent, window, cx| {
+            let target = click_target.clone();
             entity.update(cx, |panel, cx| {
-                panel.handle_slot_click(0, event.click_count(), window, cx);
+                let _ = panel.handle_answer_click(&target, event.click_count(), window, cx);
             });
         })
         .children(selected.then(|| answer_accent_bar(superseded, palette)))

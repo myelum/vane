@@ -14,13 +14,24 @@ use gpui_kit::{
     SharedString, StyledText, TestSupportExt, div, list, px,
 };
 use vane_core::instant::Answer;
-use vane_core::query::{Command, Intent};
+use vane_core::query::{Command, Intent, Revision, TargetId};
 use vane_core::rank::{ContentSummary, Item, Kind, MatchRange, Results, Section, Target};
 
 use super::Panel;
-use super::instant::{render_answer_card, tabular_numerals};
+use super::instant::{AnswerCardState, render_answer_card, tabular_numerals};
 use crate::l10n;
 use crate::theme::{Palette, VaneTheme, metrics};
+
+/// Rendered row identity verified before selecting or double-click activating a slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowClickTarget {
+    /// Flattened selectable slot index rendered for this row.
+    pub slot_index: usize,
+    /// Panel revision at the time the row was rendered.
+    pub revision: Revision,
+    /// Stable [`TargetId`] rendered in `slot_index`.
+    pub target_id: TargetId,
+}
 
 /// One flattened virtualized entry in the result list.
 #[derive(Debug, Clone)]
@@ -125,6 +136,7 @@ fn render_entry(entity: Entity<Panel>, ix: usize, narrow: bool, cx: &App) -> Any
     let palette = VaneTheme::get(cx).palette;
     let panel = entity.read(cx);
     let selected_slot = panel.selected_slot;
+    let revision = panel.revision;
     let Some(entry) = panel.entries.get(ix) else {
         return div().into_any_element();
     };
@@ -132,8 +144,11 @@ fn render_entry(entity: Entity<Panel>, ix: usize, narrow: bool, cx: &App) -> Any
         ListEntry::Answer { answer, superseded } => render_answer_card(
             entity.clone(),
             answer,
-            selected_slot == 0,
-            *superseded,
+            AnswerCardState {
+                revision,
+                selected: selected_slot == 0,
+                superseded: *superseded,
+            },
             &palette,
             cx,
         ),
@@ -144,6 +159,7 @@ fn render_entry(entity: Entity<Panel>, ix: usize, narrow: bool, cx: &App) -> Any
             entity.clone(),
             RowLayout {
                 slot_index: *slot_index,
+                revision,
                 selected: *slot_index == selected_slot,
                 narrow,
             },
@@ -206,6 +222,7 @@ fn render_heading(
 #[derive(Clone, Copy)]
 struct RowLayout {
     slot_index: usize,
+    revision: Revision,
     selected: bool,
     narrow: bool,
 }
@@ -219,9 +236,11 @@ fn render_row(
 ) -> AnyElement {
     let RowLayout {
         slot_index,
+        revision,
         selected,
         narrow,
     } = layout;
+    let rendered_id = item.id.clone();
     let hover = palette.hover;
     let accent_bar = selected.then(|| {
         div()
@@ -261,8 +280,13 @@ fn render_row(
         })
         .cursor_pointer()
         .on_click(move |event: &ClickEvent, window, cx| {
+            let click_target = RowClickTarget {
+                slot_index,
+                revision,
+                target_id: rendered_id.clone(),
+            };
             entity.update(cx, |panel, cx| {
-                panel.handle_slot_click(slot_index, event.click_count(), window, cx);
+                let _ = panel.handle_row_click(click_target, event.click_count(), window, cx);
             });
         })
         .children(accent_bar)

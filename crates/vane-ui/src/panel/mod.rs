@@ -36,6 +36,7 @@ use vane_core::query::{Intent, Revision, Scope, TargetId};
 use vane_core::rank::{Found, Results, Target};
 
 pub use keys::{KEY_CONTEXT, init};
+pub use list::RowClickTarget;
 pub use preview::{
     PreviewBody, PreviewData, PreviewDetail, PreviewDetailKey, PreviewFolderEntry, PreviewItemKind,
     PreviewLine, PreviewNotice, PreviewReply, PreviewRequest, PreviewValue,
@@ -62,7 +63,10 @@ pub type CopyAnswerCallback = Arc<dyn Fn(Revision, &str) + Send + Sync>;
 pub type ActivateItemCallback = Arc<dyn Fn(Revision, &TargetId, &Target, bool) + Send + Sync>;
 
 /// Shared callback invoked when the user dispatches any typed action via Enter, shortcut, or drawer.
-pub type ActionCallback = Arc<dyn Fn(&ActionRequest) + Send + Sync>;
+///
+/// Returns `true` when the background worker accepted the request, or `false` if the dispatch
+/// queue is full or unavailable so the panel can surface a visible failure notice.
+pub type ActionCallback = Arc<dyn Fn(&ActionRequest) -> bool + Send + Sync>;
 
 /// Callback invoked whenever selection changes or the panel hides and needs preview work updated.
 pub type PreviewRequestCallback = Arc<dyn Fn(PreviewRequest) + Send + Sync>;

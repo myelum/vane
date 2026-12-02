@@ -230,6 +230,9 @@ pub enum HotkeyRegError {
     /// Shortcut chord is invalid or reserved by the operating system.
     #[error("hotkey binding is invalid or reserved")]
     InvalidBinding,
+    /// Global hotkey listener thread failed to start or is unavailable.
+    #[error("global hotkey listener is unavailable")]
+    ListenerUnavailable,
     /// Operating system rejected registration with an error code.
     #[error("OS hotkey registration failed (code {0})")]
     OsError(u32),
@@ -244,11 +247,30 @@ pub trait HotkeyRegistrar {
     fn unregister(&mut self, handle: HotkeyHandle) -> Result<(), HotkeyRegError>;
 }
 
+/// Registrar used when the platform global hotkey listener failed to start.
+///
+/// Always fails closed with [`HotkeyRegError::ListenerUnavailable`] so Workbench never
+/// falsely claims a shortcut is registered.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnavailableHotkeyRegistrar;
+
+impl HotkeyRegistrar for UnavailableHotkeyRegistrar {
+    fn register(&mut self, _binding: HotkeyBinding) -> Result<HotkeyHandle, HotkeyRegError> {
+        Err(HotkeyRegError::ListenerUnavailable)
+    }
+
+    fn unregister(&mut self, _handle: HotkeyHandle) -> Result<(), HotkeyRegError> {
+        Err(HotkeyRegError::ListenerUnavailable)
+    }
+}
+
 /// Result of a transactional hotkey rebind operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RebindOutcome {
-    /// Candidate matched the already-active shortcut; no OS or disk change was needed.
+    /// Candidate matched the already-registered active shortcut; no OS or disk change was needed.
     Unchanged(HotkeyBinding),
+    /// Candidate registered cleanly from a previously unregistered state.
+    Registered(HotkeyBinding),
     /// Candidate registered cleanly (and saved, if persisted) before retiring `previous`.
     Rebound {
         /// Shortcut that was active before the rebind.
@@ -261,24 +283,24 @@ pub enum RebindOutcome {
 /// Errors produced during transactional hotkey rebinding.
 #[derive(Debug, thiserror::Error)]
 pub enum RebindError {
-    /// Replacement hotkey could not be registered; previous binding remains active untouched.
-    #[error("could not register `{attempted}`; kept `{kept}` active: {source}")]
+    /// Replacement hotkey could not be registered; any previous binding remains active untouched.
+    #[error("could not register `{attempted}`: {source}")]
     RegisterFailed {
         /// Replacement shortcut that failed to register.
         attempted: HotkeyBinding,
-        /// Previous working shortcut that remained active.
-        kept: HotkeyBinding,
+        /// Previous working shortcut that remained active, if any was registered.
+        kept: Option<HotkeyBinding>,
         /// Underlying registrar failure.
         #[source]
         source: HotkeyRegError,
     },
-    /// Settings store failed to save; replacement hotkey was rolled back and previous kept.
-    #[error("could not persist `{attempted}`; rolled back to `{kept}`: {source}")]
+    /// Settings store failed to save; replacement hotkey was rolled back and any previous kept.
+    #[error("could not persist `{attempted}`: {source}")]
     PersistFailed {
         /// Replacement shortcut that was rolled back.
         attempted: HotkeyBinding,
-        /// Previous working shortcut that remained active.
-        kept: HotkeyBinding,
+        /// Previous working shortcut that remained active, if any was registered.
+        kept: Option<HotkeyBinding>,
         /// Underlying settings store error.
         #[source]
         source: SettingsError,
@@ -302,6 +324,15 @@ impl HotkeyRebinder {
         }
     }
 
+    /// Create a rebinder in an explicit unregistered state (startup registration failed or pending).
+    #[must_use]
+    pub const fn unregistered(desired: HotkeyBinding) -> Self {
+        Self {
+            active_binding: desired,
+            active_handle: None,
+        }
+    }
+
     /// Register `initial` on `registrar` and return a rebinder tracking the active slot.
     pub fn register_initial<R: HotkeyRegistrar>(
         registrar: &mut R,
@@ -312,10 +343,26 @@ impl HotkeyRebinder {
         Ok(Self::from_active(initial, handle))
     }
 
-    /// Currently active global summon shortcut.
+    /// Last configured or active global summon shortcut chord.
     #[must_use]
     pub const fn active_binding(&self) -> HotkeyBinding {
         self.active_binding
+    }
+
+    /// Currently registered global summon shortcut, or `None` when unregistered/unavailable.
+    #[must_use]
+    pub const fn registered_binding(&self) -> Option<HotkeyBinding> {
+        if self.active_handle.is_some() {
+            Some(self.active_binding)
+        } else {
+            None
+        }
+    }
+
+    /// `true` when an OS global hotkey slot is confirmed registered.
+    #[must_use]
+    pub const fn is_registered(&self) -> bool {
+        self.active_handle.is_some()
     }
 
     /// Currently registered OS hotkey handle, if active.
@@ -331,7 +378,7 @@ impl HotkeyRebinder {
         candidate: HotkeyBinding,
     ) -> Result<RebindOutcome, RebindError> {
         self.validate_candidate(candidate)?;
-        if candidate == self.active_binding {
+        if self.active_handle.is_some() && candidate == self.active_binding {
             return Ok(RebindOutcome::Unchanged(candidate));
         }
 
@@ -340,7 +387,7 @@ impl HotkeyRebinder {
                 .register(candidate)
                 .map_err(|source| RebindError::RegisterFailed {
                     attempted: candidate,
-                    kept: self.active_binding,
+                    kept: self.registered_binding(),
                     source,
                 })?;
 
@@ -357,7 +404,7 @@ impl HotkeyRebinder {
         candidate: HotkeyBinding,
     ) -> Result<RebindOutcome, RebindError> {
         self.validate_candidate(candidate)?;
-        if candidate == self.active_binding {
+        if self.active_handle.is_some() && candidate == self.active_binding {
             return Ok(RebindOutcome::Unchanged(candidate));
         }
 
@@ -367,7 +414,7 @@ impl HotkeyRebinder {
                 .register(candidate)
                 .map_err(|source| RebindError::RegisterFailed {
                     attempted: candidate,
-                    kept: self.active_binding,
+                    kept: self.registered_binding(),
                     source,
                 })?;
 
@@ -380,7 +427,7 @@ impl HotkeyRebinder {
             }
             return Err(RebindError::PersistFailed {
                 attempted: candidate,
-                kept: self.active_binding,
+                kept: self.registered_binding(),
                 source,
             });
         }
@@ -395,7 +442,7 @@ impl HotkeyRebinder {
             .validate()
             .map_err(|source| RebindError::RegisterFailed {
                 attempted: candidate,
-                kept: self.active_binding,
+                kept: self.registered_binding(),
                 source,
             })
     }
@@ -406,16 +453,19 @@ impl HotkeyRebinder {
         candidate: HotkeyBinding,
         new_handle: HotkeyHandle,
     ) -> RebindOutcome {
-        if let Some(old_handle) = self.active_handle.replace(new_handle)
-            && let Err(error) = registrar.unregister(old_handle)
-        {
-            tracing::warn!(%error, "could not unregister previous hotkey slot");
-        }
+        let had_previous = self.active_handle.replace(new_handle);
         let previous = self.active_binding;
         self.active_binding = candidate;
-        RebindOutcome::Rebound {
-            previous,
-            active: candidate,
+        if let Some(old_handle) = had_previous {
+            if let Err(error) = registrar.unregister(old_handle) {
+                tracing::warn!(%error, "could not unregister previous hotkey slot");
+            }
+            RebindOutcome::Rebound {
+                previous,
+                active: candidate,
+            }
+        } else {
+            RebindOutcome::Registered(candidate)
         }
     }
 }

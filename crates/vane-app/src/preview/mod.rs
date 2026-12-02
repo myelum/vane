@@ -644,7 +644,9 @@ mod tests {
             match_ranges: Vec::new(),
             badge: String::new(),
             score: 0,
-            target: Target::Window(vane_core::query::WindowId(7)),
+            target: Target::Window(vane_core::query::WindowTarget::from_hwnd(
+                vane_core::query::WindowId(7),
+            )),
         };
         let win_preview = load_preview(&win_item, &cancel);
         assert!(win_preview.details.iter().any(|d| {

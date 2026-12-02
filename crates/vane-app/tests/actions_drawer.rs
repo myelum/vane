@@ -12,13 +12,14 @@ use vane_app::catalog::windows::{
     LiveWindowState, OpenWindow, SwitchError, WindowBackend, WindowCatalog, WindowIdentity,
 };
 use vane_app::clipboard::{
-    ClipboardError, ClipboardWriter, DROPFILES_HEADER_SIZE, encode_cf_hdrop, encode_cf_unicodetext,
+    ClipboardError, ClipboardSessionOps, ClipboardWriter, DROPFILES_HEADER_SIZE,
+    MAX_CLIPBOARD_BYTES, encode_cf_hdrop, encode_cf_unicodetext, write_clipboard_with_ops,
 };
 use vane_app::dispatch::{ActionDispatcher, DispatchError, DispatchOutcome, ShellOpenBackend};
 use vane_app::host::focus::FocusError;
 use vane_core::actions::{ActionId, ActionRequest, ActionTarget};
 use vane_core::instant::{Answer, AnswerKind};
-use vane_core::query::{Command, Revision, TargetId, WindowId};
+use vane_core::query::{Command, Revision, TargetId, WindowId, WindowTarget};
 use vane_core::rank::{Kind, Launch, Target};
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -147,6 +148,7 @@ fn decode_utf16_le(bytes: &[u8]) -> Vec<u16> {
 
 struct DispatchHarness {
     dispatcher: ActionDispatcher,
+    catalog: Arc<WindowCatalog>,
     launch: Arc<FakeLaunch>,
     shell: Arc<FakeShell>,
     clipboard: Arc<FakeClipboard>,
@@ -179,10 +181,11 @@ fn build_dispatch_harness() -> std::io::Result<DispatchHarness> {
         Arc::clone(&launch) as Arc<dyn LaunchBackend>,
         Arc::clone(&shell) as Arc<dyn ShellOpenBackend>,
         Arc::clone(&clipboard) as Arc<dyn ClipboardWriter>,
-        Some(catalog),
+        Some(Arc::clone(&catalog)),
     );
     Ok(DispatchHarness {
         dispatcher,
+        catalog,
         launch,
         shell,
         clipboard,
@@ -340,11 +343,17 @@ fn actions_drawer_shared_dispatch_routes_files_and_apps() {
 #[test]
 fn actions_drawer_shared_dispatch_switches_windows_and_rejects_recycled_or_invalid() {
     let harness = build_dispatch_harness().expect("dispatch harness");
+    let win_id = TargetId::for_window(harness.win_identity.hwnd);
+    let live_target = harness
+        .catalog
+        .lookup_target(&win_id)
+        .expect("live window target with lifetime token");
+    assert_ne!(live_target.token, 0);
     let window_target = ActionTarget::Item {
-        id: TargetId::for_window(harness.win_identity.hwnd),
+        id: win_id.clone(),
         kind: Kind::Window,
         title: "Design Notes".into(),
-        target: Target::Window(harness.win_identity.hwnd),
+        target: Target::Window(live_target),
     };
     assert_eq!(
         harness
@@ -361,6 +370,24 @@ fn actions_drawer_shared_dispatch_switches_windows_and_rejects_recycled_or_inval
         lock_unpoisoned(&harness.windows.activated).as_slice(),
         &[harness.win_identity.hwnd]
     );
+
+    // Handle-only WindowTarget without catalog lifetime token fails closed.
+    let untracked = harness.dispatcher.dispatch(&ActionRequest {
+        revision: Revision(3),
+        action: ActionId::SwitchWindow,
+        target: ActionTarget::Item {
+            id: win_id,
+            kind: Kind::Window,
+            title: "Design Notes".into(),
+            target: Target::Window(WindowTarget::from_hwnd(harness.win_identity.hwnd)),
+        },
+    });
+    assert!(matches!(
+        untracked,
+        Err(DispatchError::WindowSwitch(
+            SwitchError::WindowClosed { .. }
+        ))
+    ));
 
     *lock_unpoisoned(&harness.windows.live_pid) = 888;
     let recycled = harness.dispatcher.dispatch(&ActionRequest {
@@ -385,6 +412,53 @@ fn actions_drawer_shared_dispatch_switches_windows_and_rejects_recycled_or_inval
         Err(DispatchError::InvalidActionForTarget {
             action: ActionId::CopyFile
         })
+    );
+}
+
+#[test]
+fn actions_drawer_recycled_hwnd_across_catalog_refresh_is_rejected() {
+    let harness = build_dispatch_harness().expect("dispatch harness");
+    let catalog = harness.catalog.clone();
+    let initial_candidate = catalog
+        .candidates()
+        .into_iter()
+        .next()
+        .expect("initial window candidate");
+
+    // Simulate Window A closing and Window B recycling the same HWND before a catalog refresh.
+    let replacement = OpenWindow {
+        identity: WindowIdentity {
+            hwnd: harness.win_identity.hwnd,
+            pid: 999,
+            process_start_ticks: Some(250_000),
+            process_image: Some("c:/apps/banking.exe".into()),
+        },
+        title: "Online Banking".into(),
+        app_name: "banking".into(),
+    };
+    *lock_unpoisoned(&harness.windows.entries) = vec![replacement];
+    *lock_unpoisoned(&harness.windows.live_pid) = 999;
+    assert!(catalog.refresh_blocking(Duration::from_secs(2)));
+
+    // Dispatching the stale request captured for Window A MUST fail even after catalog refresh!
+    let request = ActionRequest {
+        revision: Revision(3),
+        action: ActionId::SwitchWindow,
+        target: ActionTarget::Item {
+            id: initial_candidate.id,
+            kind: initial_candidate.kind,
+            title: initial_candidate.title,
+            target: initial_candidate.target,
+        },
+    };
+    let res = harness.dispatcher.dispatch(&request);
+    assert!(
+        res.is_err(),
+        "recycled HWND after catalog refresh must be rejected, got {res:?}"
+    );
+    assert!(
+        lock_unpoisoned(&harness.windows.activated).is_empty(),
+        "recycled replacement window must never be activated"
     );
 }
 
@@ -431,5 +505,161 @@ fn actions_drawer_shared_dispatch_copies_answers_and_runs_commands() {
             })
             .expect("run command"),
         DispatchOutcome::Command(Command::Quit)
+    );
+}
+
+#[derive(Default)]
+struct FakeWin32ClipboardOps {
+    events: Vec<&'static str>,
+    owner_alive: bool,
+    clipboard_open: bool,
+    open_owner: Option<usize>,
+    clipboard_owner: Option<usize>,
+    allocs_live: usize,
+    fail_open: bool,
+    fail_empty: bool,
+    fail_set: bool,
+}
+
+impl ClipboardSessionOps for FakeWin32ClipboardOps {
+    type Owner = usize;
+    type Mem = usize;
+
+    fn create_owner(&mut self) -> Result<usize, u32> {
+        self.owner_alive = true;
+        self.events.push("create_owner");
+        Ok(0x1234)
+    }
+
+    fn destroy_owner(&mut self, owner: usize) {
+        assert_eq!(owner, 0x1234);
+        assert!(
+            !self.clipboard_open,
+            "CloseClipboard MUST run before DestroyWindow(owner)"
+        );
+        self.owner_alive = false;
+        self.events.push("destroy_owner");
+    }
+
+    fn is_valid_owner(&self, owner: usize) -> bool {
+        owner != 0
+    }
+
+    fn alloc_mem(&mut self, _bytes: &[u8]) -> Result<usize, ClipboardError> {
+        self.allocs_live += 1;
+        self.events.push("alloc_mem");
+        Ok(0x9000)
+    }
+
+    fn free_mem(&mut self, _mem: usize) {
+        assert!(self.allocs_live > 0, "double free detected");
+        self.allocs_live -= 1;
+        self.events.push("free_mem");
+    }
+
+    fn open_clipboard(&mut self, owner: usize) -> Result<(), u32> {
+        assert!(owner != 0, "OpenClipboard MUST pass non-null owner HWND");
+        assert!(self.owner_alive, "owner HWND must be alive");
+        if self.fail_open {
+            return Err(5);
+        }
+        self.clipboard_open = true;
+        self.open_owner = Some(owner);
+        self.events.push("open_clipboard");
+        Ok(())
+    }
+
+    fn close_clipboard(&mut self) {
+        assert!(self.clipboard_open);
+        assert!(
+            self.owner_alive,
+            "owner must stay alive through CloseClipboard"
+        );
+        self.clipboard_open = false;
+        self.events.push("close_clipboard");
+    }
+
+    fn empty_clipboard(&mut self) -> Result<(), u32> {
+        assert!(self.clipboard_open);
+        if self.fail_empty {
+            return Err(1418);
+        }
+        self.clipboard_owner = self.open_owner;
+        self.events.push("empty_clipboard");
+        Ok(())
+    }
+
+    fn set_clipboard_data(&mut self, _format: u32, _mem: usize) -> Result<(), u32> {
+        assert!(self.clipboard_open);
+        assert!(
+            self.clipboard_owner.is_some_and(|h| h != 0),
+            "SetClipboardData requires non-null clipboard owner set by EmptyClipboard"
+        );
+        if self.fail_set {
+            return Err(1418);
+        }
+        // Ownership transfers to Windows on success.
+        self.allocs_live -= 1;
+        self.events.push("set_clipboard_data");
+        Ok(())
+    }
+}
+
+#[test]
+fn clipboard_win32_session_requires_non_null_owner_and_cleans_up_in_raii_order() {
+    let mut ok_ops = FakeWin32ClipboardOps::default();
+    write_clipboard_with_ops(&mut ok_ops, 13, b"a\0\0\0", Duration::ZERO)
+        .expect("valid owner session succeeds");
+    assert_eq!(
+        ok_ops.events,
+        vec![
+            "create_owner",
+            "alloc_mem",
+            "open_clipboard",
+            "empty_clipboard",
+            "set_clipboard_data",
+            "close_clipboard",
+            "destroy_owner",
+        ]
+    );
+    assert!(!ok_ops.owner_alive && !ok_ops.clipboard_open && ok_ops.allocs_live == 0);
+
+    for (label, fail_open, fail_empty, fail_set) in [
+        ("open", true, false, false),
+        ("empty", false, true, false),
+        ("set", false, false, true),
+    ] {
+        let mut ops = FakeWin32ClipboardOps {
+            fail_open,
+            fail_empty,
+            fail_set,
+            ..FakeWin32ClipboardOps::default()
+        };
+        let res = write_clipboard_with_ops(&mut ops, 13, b"x\0", Duration::ZERO);
+        assert!(res.is_err(), "{label} failure must return Err");
+        assert!(
+            !ops.owner_alive && !ops.clipboard_open && ops.allocs_live == 0,
+            "{label} failure must leave zero leaked handles or allocations"
+        );
+    }
+}
+
+#[test]
+fn clipboard_encoders_enforce_16_mib_cap_incrementally() {
+    let max_chars = (MAX_CLIPBOARD_BYTES / 2) - 1;
+    let exact = "a".repeat(max_chars);
+    let encoded = encode_cf_unicodetext(&exact).expect("exact 16 MiB cap must fit");
+    assert_eq!(encoded.len(), MAX_CLIPBOARD_BYTES);
+
+    let too_big = "a".repeat(max_chars + 1);
+    assert_eq!(
+        encode_cf_unicodetext(&too_big),
+        Err(ClipboardError::PayloadTooLarge)
+    );
+
+    let huge_path = PathBuf::from("x".repeat(MAX_CLIPBOARD_BYTES / 2));
+    assert_eq!(
+        encode_cf_hdrop(&[huge_path]),
+        Err(ClipboardError::PayloadTooLarge)
     );
 }

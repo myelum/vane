@@ -115,6 +115,39 @@ impl Command {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WindowId(pub u64);
 
+/// Snapshot identity and lifetime token for a switchable open top-level window.
+///
+/// Carried end-to-end inside [`crate::rank::Target::Window`] and
+/// [`crate::actions::ActionRequest`] so focus switching never re-resolves by HWND alone
+/// and rejects recycled handles even across background catalog refreshes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WindowTarget {
+    /// Native top-level window handle (`HWND`).
+    pub hwnd: WindowId,
+    /// Owning OS process identifier captured when snapshotted.
+    pub pid: u32,
+    /// Process creation timestamp (100-ns ticks), if readable.
+    pub process_start_ticks: Option<u64>,
+    /// Normalized lowercase executable image path, if readable.
+    pub process_image: Option<String>,
+    /// Monotonic lifetime token issued by the window catalog for this window identity.
+    pub token: u64,
+}
+
+impl WindowTarget {
+    /// Construct a handle-only window target (fails closed if dispatched without a catalog token).
+    #[must_use]
+    pub const fn from_hwnd(hwnd: WindowId) -> Self {
+        Self {
+            hwnd,
+            pid: 0,
+            process_start_ticks: None,
+            process_image: None,
+            token: 0,
+        }
+    }
+}
+
 /// Stable identity for a result row across keystrokes, revisions, and scope switches.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TargetId(String);

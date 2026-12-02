@@ -299,7 +299,7 @@ mod actions_drawer {
         is_action_valid_for_item, primary_action_for_slot, secondary_action_for_slot,
     };
     use crate::instant::{Answer, AnswerKind};
-    use crate::query::{Command, TargetId, WindowId};
+    use crate::query::{Command, TargetId, WindowId, WindowTarget};
     use crate::rank::{Item, Kind, Launch, Slot, Target};
 
     fn make_item(kind: Kind, target: Target) -> Item {
@@ -377,7 +377,10 @@ mod actions_drawer {
             &packaged_app
         ));
 
-        let window = make_item(Kind::Window, Target::Window(WindowId(77)));
+        let window = make_item(
+            Kind::Window,
+            Target::Window(WindowTarget::from_hwnd(WindowId(77))),
+        );
         let window_ids: Vec<ActionId> = actions_for_item(&window)
             .iter()
             .map(|spec| spec.id)

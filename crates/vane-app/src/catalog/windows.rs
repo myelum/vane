@@ -5,13 +5,13 @@
 //! identity live on switch so a recycled HWND can never activate another process, restores
 //! minimized windows before focusing, and reuses `crate::host::focus::activate_window`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use thiserror::Error;
-use vane_core::query::{TargetId, WindowId};
+use vane_core::query::{TargetId, WindowId, WindowTarget};
 use vane_core::rank::{Candidate, Item, Kind, Section, Target, rank_candidates};
 
 use super::{BackgroundSnapshot, lock_unpoisoned};
@@ -44,6 +44,12 @@ pub enum SwitchError {
     /// Target identifier was not found in the active window snapshot.
     #[error("window target is no longer present in snapshot: {0}")]
     UnknownTarget(TargetId),
+    /// Window snapshot lifetime token expired (window closed or handle was recycled across refresh).
+    #[error("window {hwnd:?} lifetime token expired or was invalidated")]
+    ExpiredToken {
+        /// Handle whose snapshot lifetime token is no longer active.
+        hwnd: WindowId,
+    },
     /// Restoring a minimized window before focus activation failed.
     #[error("failed to restore minimized window {hwnd:?}")]
     RestoreFailed {
@@ -101,9 +107,21 @@ impl OpenWindow {
         TargetId::for_window(self.identity.hwnd)
     }
 
-    /// Convert this open window into a rankable `vane_core::rank::Candidate`.
+    /// Convert this open window into a [`WindowTarget`] carrying full identity and lifetime `token`.
     #[must_use]
-    pub fn to_candidate(&self) -> Candidate {
+    pub fn to_window_target(&self, token: u64) -> WindowTarget {
+        WindowTarget {
+            hwnd: self.identity.hwnd,
+            pid: self.identity.pid,
+            process_start_ticks: self.identity.process_start_ticks,
+            process_image: self.identity.process_image.clone(),
+            token,
+        }
+    }
+
+    /// Convert this open window into a rankable `vane_core::rank::Candidate` bound to `token`.
+    #[must_use]
+    pub fn to_candidate_with_token(&self, token: u64) -> Candidate {
         Candidate {
             id: self.id(),
             section: Section::Windows,
@@ -112,8 +130,14 @@ impl OpenWindow {
             detail: self.app_name.clone(),
             keywords: self.app_name.clone(),
             badge: "Window".to_owned(),
-            target: Target::Window(self.identity.hwnd),
+            target: Target::Window(self.to_window_target(token)),
         }
+    }
+
+    /// Convert this open window into a rankable `vane_core::rank::Candidate` (untracked token `0`).
+    #[must_use]
+    pub fn to_candidate(&self) -> Candidate {
+        self.to_candidate_with_token(0)
     }
 }
 
@@ -230,11 +254,60 @@ impl WindowBackend for SystemWindowBackend {
     }
 }
 
+#[derive(Debug, Clone)]
+struct TrackedWindow {
+    window: OpenWindow,
+    token: u64,
+}
+
+#[derive(Default)]
+struct WindowTokenTable {
+    next_token: u64,
+    by_identity: HashMap<WindowIdentity, u64>,
+    by_token: HashMap<u64, WindowIdentity>,
+}
+
+impl WindowTokenTable {
+    fn refresh(&mut self, windows: Vec<OpenWindow>) -> Vec<TrackedWindow> {
+        let mut next_by_identity = HashMap::with_capacity(windows.len());
+        let mut next_by_token = HashMap::with_capacity(windows.len());
+        let mut tracked = Vec::with_capacity(windows.len());
+        for window in windows {
+            let token = match self.by_identity.get(&window.identity).copied() {
+                Some(existing) => existing,
+                None => {
+                    self.next_token = self.next_token.saturating_add(1).max(1);
+                    self.next_token
+                }
+            };
+            next_by_identity.insert(window.identity.clone(), token);
+            next_by_token.insert(token, window.identity.clone());
+            tracked.push(TrackedWindow { window, token });
+        }
+        self.by_identity = next_by_identity;
+        self.by_token = next_by_token;
+        tracked
+    }
+
+    fn verify_token(&self, target: &WindowTarget) -> Option<WindowIdentity> {
+        if target.token == 0 {
+            return None;
+        }
+        let expected = self.by_token.get(&target.token)?;
+        let matches = expected.hwnd == target.hwnd
+            && expected.pid == target.pid
+            && expected.process_start_ticks == target.process_start_ticks
+            && expected.process_image == target.process_image;
+        matches.then(|| expected.clone())
+    }
+}
+
 /// Background-cached open-window catalog snapshotting top-level HWNDs outside the UI thread.
 pub struct WindowCatalog {
     backend: Arc<dyn WindowBackend>,
     excluded_hwnds: Arc<Mutex<HashSet<WindowId>>>,
-    cache: BackgroundSnapshot<OpenWindow>,
+    tokens: Arc<Mutex<WindowTokenTable>>,
+    cache: BackgroundSnapshot<TrackedWindow>,
 }
 
 impl WindowCatalog {
@@ -246,15 +319,19 @@ impl WindowCatalog {
     /// Start an open-window catalog backed by a custom [`WindowBackend`] on a worker thread.
     pub fn with_backend(backend: Arc<dyn WindowBackend>, exclude_pid: u32) -> io::Result<Self> {
         let excluded_hwnds = Arc::new(Mutex::new(HashSet::new()));
+        let tokens = Arc::new(Mutex::new(WindowTokenTable::default()));
         let worker_backend = Arc::clone(&backend);
         let worker_excluded = Arc::clone(&excluded_hwnds);
+        let worker_tokens = Arc::clone(&tokens);
         let cache = BackgroundSnapshot::spawn("vane-windows-snap", move || {
             let excluded = lock_unpoisoned(&worker_excluded).clone();
-            collect_filtered_windows(worker_backend.as_ref(), exclude_pid, &excluded)
+            let raw = collect_filtered_windows(worker_backend.as_ref(), exclude_pid, &excluded);
+            lock_unpoisoned(&worker_tokens).refresh(raw)
         })?;
         Ok(Self {
             backend,
             excluded_hwnds,
+            tokens,
             cache,
         })
     }
@@ -279,15 +356,17 @@ impl WindowCatalog {
     /// Clone the latest cached window snapshot in O(1) time without touching Win32.
     #[must_use]
     pub fn snapshot(&self) -> Arc<[OpenWindow]> {
-        self.cache.snapshot()
+        let tracked = self.cache.snapshot();
+        tracked.iter().map(|entry| entry.window.clone()).collect()
     }
 
-    /// Build rankable `Candidate` rows from the latest cached window snapshot.
+    /// Build rankable `Candidate` rows carrying live snapshot identities and lifetime tokens.
     #[must_use]
     pub fn candidates(&self) -> Vec<Candidate> {
-        self.snapshot()
+        self.cache
+            .snapshot()
             .iter()
-            .map(OpenWindow::to_candidate)
+            .map(|entry| entry.window.to_candidate_with_token(entry.token))
             .collect()
     }
 
@@ -301,10 +380,35 @@ impl WindowCatalog {
     /// Look up one snapshotted open window by its stable [`TargetId`].
     #[must_use]
     pub fn lookup(&self, id: &TargetId) -> Option<OpenWindow> {
-        self.snapshot()
+        self.cache
+            .snapshot()
             .iter()
-            .find(|entry| entry.id() == *id)
-            .cloned()
+            .find(|entry| entry.window.id() == *id)
+            .map(|entry| entry.window.clone())
+    }
+
+    /// Look up the live [`WindowTarget`] (with identity + lifetime token) for `id`.
+    #[must_use]
+    pub fn lookup_target(&self, id: &TargetId) -> Option<WindowTarget> {
+        self.cache
+            .snapshot()
+            .iter()
+            .find(|entry| entry.window.id() == *id)
+            .map(|entry| entry.window.to_window_target(entry.token))
+    }
+
+    /// Validate `target`'s lifetime token and full identity, revalidate live OS state, and switch focus.
+    ///
+    /// Rejects expired/revoked tokens (including HWNDs recycled across a catalog refresh) and
+    /// live identity mismatches before calling restore or foreground activation.
+    pub fn switch_target(&self, target: &WindowTarget) -> Result<(), SwitchError> {
+        if target.hwnd.0 == 0 || target.pid == 0 {
+            return Err(SwitchError::WindowClosed { hwnd: target.hwnd });
+        }
+        let Some(identity) = lock_unpoisoned(&self.tokens).verify_token(target) else {
+            return Err(SwitchError::ExpiredToken { hwnd: target.hwnd });
+        };
+        self.switch_identity(&identity)
     }
 
     /// Look up `id` in the active snapshot, revalidate live identity, and switch focus to it.

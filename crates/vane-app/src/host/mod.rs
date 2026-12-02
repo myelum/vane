@@ -6,35 +6,41 @@
 pub mod focus;
 #[cfg(windows)]
 pub mod windows;
+pub mod wiring;
 
 use std::io::{self, Write};
-use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use vane_core::actions::ActionRequest;
-use vane_core::query::{Command, Intent, Revision, Scope};
+use vane_core::query::WindowId;
 use vane_ui::panel::{
     ActionCallback, PanelStatus, PreviewRequest, PreviewRequestCallback, QueryCallback,
 };
+#[cfg(windows)]
+use vane_ui::summon::HotkeyRegistration;
 #[cfg(not(windows))]
 use vane_ui::summon::{FocusOutcome, MonitorWorkArea, NativeWindowHandle, RectPx};
 use vane_ui::summon::{
-    HostCommand, HostCommander, PanelUpdate, PanelUpdater, ResidentConfig, WindowHost, run_resident,
+    HostCommand, HostCommander, PanelUpdater, ResidentConfig, WindowHost, run_resident,
 };
 use vane_ui::theme::{BackdropPreference, SystemAccessibility, ThemeChoice};
-use vane_ui::workbench::{WorkbenchCommand, WorkbenchCommandCallback, WorkbenchUpdate};
+use vane_ui::workbench::{WorkbenchCommandCallback, WorkbenchUpdate};
 
-use crate::dispatch::{ActionDispatcher, DispatchOutcome};
+use crate::catalog::{AppCatalog, WindowCatalog};
+use crate::dispatch::ActionDispatcher;
 use crate::index::IndexClient;
-use crate::local::roots::{ApprovedRoots, SystemPlaceholderDetector};
 use crate::local::{FileRouter, LocalFiles};
-use crate::preview::PreviewLoader;
-use crate::search::{SearchCoordinator, SearchPatch, SearchProvider};
-use crate::settings::{
-    FallbackHotkeyRegistrar, HotkeyRegistrar, LaunchSettings, SettingsController, SettingsStore,
+#[cfg(not(windows))]
+use crate::settings::FallbackHotkeyRegistrar;
+#[cfg(windows)]
+use crate::settings::UnavailableHotkeyRegistrar;
+use crate::settings::{HotkeyRegistrar, LaunchSettings, SettingsController, SettingsStore};
+use wiring::{
+    ResidentSearchProvider, SearchMsg, SettingsMsg, SettingsPumpDeps, effective_roots,
+    run_dispatch_pump, run_preview_pump, run_search_pump, run_settings_pump,
 };
 
 const ACTION_CHANNEL_CAPACITY: usize = 16;
@@ -42,7 +48,6 @@ const QUERY_CHANNEL_CAPACITY: usize = 16;
 const PREVIEW_CHANNEL_CAPACITY: usize = 16;
 const SETTINGS_CHANNEL_CAPACITY: usize = 16;
 const TELEMETRY_CHANNEL_CAPACITY: usize = 64;
-const COORDINATOR_WAIT_SLICE: Duration = Duration::from_millis(25);
 
 /// Launch options for Vane's resident desktop session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,14 +86,21 @@ pub fn launch_resident(options: ResidentOptions) {
     let appearance = controller.appearance();
     let workbench_initial = controller.snapshot();
     let initial_hotkey = controller.settings().hotkey;
+    let initial_toggles = controller.settings().providers;
+    let initial_roots = effective_roots(&controller.settings().roots);
 
-    let (query_tx, query_rx) = mpsc::sync_channel::<QueryRequest>(QUERY_CHANNEL_CAPACITY);
+    let (search_tx, search_rx) = mpsc::sync_channel::<SearchMsg>(QUERY_CHANNEL_CAPACITY);
+    let query_tx = search_tx.clone();
     let on_query: QueryCallback = Arc::new(move |revision, raw, scope, _intent| {
-        let _ = query_tx.try_send(QueryRequest {
+        let _ = query_tx.try_send(SearchMsg::Query {
             revision,
             raw: raw.to_owned(),
             scope,
         });
+    });
+    let hide_search_tx = search_tx.clone();
+    let on_hide: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _ = hide_search_tx.try_send(SearchMsg::PanelHidden);
     });
 
     let (preview_tx, preview_rx) = mpsc::sync_channel::<PreviewRequest>(PREVIEW_CHANNEL_CAPACITY);
@@ -97,9 +109,8 @@ pub fn launch_resident(options: ResidentOptions) {
     });
 
     let (action_tx, action_rx) = mpsc::sync_channel::<ActionRequest>(ACTION_CHANNEL_CAPACITY);
-    let on_action: ActionCallback = Arc::new(move |request| {
-        let _ = action_tx.try_send(request.clone());
-    });
+    let on_action: ActionCallback =
+        Arc::new(move |request| action_tx.try_send(request.clone()).is_ok());
 
     let (settings_tx, settings_rx) = mpsc::sync_channel::<SettingsMsg>(SETTINGS_CHANNEL_CAPACITY);
     let wb_settings_tx = settings_tx.clone();
@@ -119,33 +130,140 @@ pub fn launch_resident(options: ResidentOptions) {
         on_preview_request: Some(on_preview_request),
         workbench_initial: Some(workbench_initial),
         on_workbench_command: Some(on_workbench_command),
-        on_ready: Some(Box::new(move |commander, updater, _handle| {
-            let platform_registrar = start_platform_listeners(
-                commander.clone(),
-                host_for_ready,
-                initial_hotkey,
-                settings_tx,
-            );
-            start_settings_pump(
+        on_hide: Some(on_hide),
+        on_ready: Some(Box::new(move |commander, updater, native_handle| {
+            boot_resident_workers(ResidentWorkerBoot {
                 controller,
+                host: host_for_ready,
+                initial_hotkey,
+                initial_toggles,
+                initial_roots,
+                search_tx,
+                search_rx,
+                action_rx,
+                preview_rx,
+                settings_tx,
                 settings_rx,
-                platform_registrar,
-                commander.clone(),
-                updater.clone(),
-            );
-            start_dispatch_pump(action_rx, commander, updater.clone());
-            start_preview_pump(preview_rx, updater.clone());
-            start_search_pump(query_rx, updater);
-            let ready_us = started_at.elapsed().as_micros();
-            tracing::info!(
-                target: "vane::telemetry",
-                startup_to_ready_us = ready_us,
-                "resident_ready"
-            );
+                commander,
+                updater,
+                native_handle,
+                started_at,
+            });
         })),
     };
 
     run_resident(config);
+}
+
+struct ResidentWorkerBoot {
+    controller: SettingsController,
+    host: Arc<dyn WindowHost>,
+    initial_hotkey: crate::settings::HotkeyBinding,
+    initial_toggles: crate::settings::ProviderToggles,
+    initial_roots: crate::local::roots::ApprovedRoots,
+    search_tx: SyncSender<SearchMsg>,
+    search_rx: mpsc::Receiver<SearchMsg>,
+    action_rx: mpsc::Receiver<ActionRequest>,
+    preview_rx: mpsc::Receiver<PreviewRequest>,
+    settings_tx: SyncSender<SettingsMsg>,
+    settings_rx: mpsc::Receiver<SettingsMsg>,
+    commander: HostCommander,
+    updater: PanelUpdater,
+    native_handle: vane_ui::summon::NativeWindowHandle,
+    started_at: Instant,
+}
+
+fn boot_resident_workers(boot: ResidentWorkerBoot) {
+    let file_router = Arc::new(FileRouter::new(
+        IndexClient::service(),
+        LocalFiles::new(boot.initial_roots),
+    ));
+    let toggles = Arc::new(RwLock::new(boot.initial_toggles));
+    let apps = AppCatalog::new().ok().map(Arc::new);
+    let windows = WindowCatalog::new().ok().map(Arc::new);
+    if let Some(ref catalog) = apps {
+        catalog.request_refresh();
+    }
+    if let Some(ref catalog) = windows {
+        if boot.native_handle.0 != 0 {
+            catalog.exclude_window(WindowId(boot.native_handle.0 as u64));
+        }
+        catalog.request_refresh();
+    }
+
+    let platform_registrar = start_platform_listeners(
+        boot.commander.clone(),
+        boot.host,
+        boot.initial_hotkey,
+        boot.settings_tx.clone(),
+    );
+    start_settings_pump(
+        boot.controller,
+        boot.settings_rx,
+        platform_registrar,
+        SettingsPumpDeps {
+            file_router: Arc::clone(&file_router),
+            toggles: Arc::clone(&toggles),
+            search_tx: boot.search_tx,
+            commander: boot.commander.clone(),
+            updater: boot.updater.clone(),
+        },
+    );
+    start_dispatch_pump(
+        boot.action_rx,
+        ActionDispatcher::system(windows.clone()),
+        boot.commander,
+        boot.updater.clone(),
+        boot.settings_tx,
+        build_rescan_callback(Arc::clone(&file_router), apps.clone(), windows.clone()),
+    );
+    start_preview_pump(boot.preview_rx, boot.updater.clone());
+    if let (Some(apps), Some(windows)) = (apps, windows) {
+        let provider = Arc::new(ResidentSearchProvider::new(
+            Arc::clone(&file_router),
+            apps,
+            windows,
+            toggles,
+        ));
+        start_search_pump(
+            boot.search_rx,
+            provider,
+            file_router,
+            boot.initial_toggles,
+            boot.updater,
+        );
+    } else {
+        tracing::warn!("could not start resident app/window catalogs; falling back to file router");
+        start_search_pump(
+            boot.search_rx,
+            Arc::clone(&file_router) as Arc<dyn crate::search::SearchProvider>,
+            file_router,
+            boot.initial_toggles,
+            boot.updater,
+        );
+    }
+    let ready_us = boot.started_at.elapsed().as_micros();
+    tracing::info!(
+        target: "vane::telemetry",
+        startup_to_ready_us = ready_us,
+        "resident_ready"
+    );
+}
+
+fn build_rescan_callback(
+    file_router: Arc<FileRouter>,
+    apps: Option<Arc<AppCatalog>>,
+    windows: Option<Arc<WindowCatalog>>,
+) -> Arc<dyn Fn() + Send + Sync> {
+    Arc::new(move || {
+        file_router.local_files().evict_cache();
+        if let Some(ref catalog) = apps {
+            catalog.request_refresh();
+        }
+        if let Some(ref catalog) = windows {
+            catalog.request_refresh();
+        }
+    })
 }
 
 fn load_initial_settings(
@@ -166,15 +284,12 @@ fn load_initial_settings(
     }
 }
 
-enum SettingsMsg {
-    Command(WorkbenchCommand),
-    #[cfg(windows)]
-    Accessibility(SystemAccessibility),
-}
-
 enum AppHotkeyRegistrar {
     #[cfg(windows)]
     Win32(windows::HotkeyThreadRegistrar),
+    #[cfg(windows)]
+    Unavailable(UnavailableHotkeyRegistrar),
+    #[cfg(not(windows))]
     Fallback(FallbackHotkeyRegistrar),
 }
 
@@ -186,6 +301,9 @@ impl HotkeyRegistrar for AppHotkeyRegistrar {
         match self {
             #[cfg(windows)]
             Self::Win32(inner) => inner.register(binding),
+            #[cfg(windows)]
+            Self::Unavailable(inner) => inner.register(binding),
+            #[cfg(not(windows))]
             Self::Fallback(inner) => inner.register(binding),
         }
     }
@@ -197,6 +315,9 @@ impl HotkeyRegistrar for AppHotkeyRegistrar {
         match self {
             #[cfg(windows)]
             Self::Win32(inner) => inner.unregister(handle),
+            #[cfg(windows)]
+            Self::Unavailable(inner) => inner.unregister(handle),
+            #[cfg(not(windows))]
             Self::Fallback(inner) => inner.unregister(handle),
         }
     }
@@ -254,7 +375,7 @@ fn start_platform_listeners(
         }
     }
 
-    match windows::HotkeyListener::spawn_with_binding(commander, initial_hotkey) {
+    match windows::HotkeyListener::spawn_with_binding(commander.clone(), initial_hotkey) {
         Ok((listener, registrar, initial)) => {
             let _ = HOTKEY_LISTENER.set(listener);
             PlatformRegistrar {
@@ -264,8 +385,9 @@ fn start_platform_listeners(
         }
         Err(error) => {
             tracing::warn!(%error, "could not start global hotkey listener");
+            let _ = commander.try_send(HostCommand::HotkeyStatus(HotkeyRegistration::Unavailable));
             PlatformRegistrar {
-                registrar: AppHotkeyRegistrar::Fallback(FallbackHotkeyRegistrar::default()),
+                registrar: AppHotkeyRegistrar::Unavailable(UnavailableHotkeyRegistrar),
                 initial_slot: None,
             }
         }
@@ -295,82 +417,63 @@ fn start_settings_pump(
     mut controller: SettingsController,
     rx: mpsc::Receiver<SettingsMsg>,
     platform: PlatformRegistrar,
-    commander: HostCommander,
-    updater: PanelUpdater,
+    deps: SettingsPumpDeps,
 ) {
     if let Some((binding, handle)) = platform.initial_slot {
         controller.attach_active_hotkey(binding, handle);
-        let _ = commander.try_send(HostCommand::Workbench(WorkbenchUpdate::SyncSnapshot(
+    }
+    let _ = deps
+        .commander
+        .try_send(HostCommand::Workbench(WorkbenchUpdate::SyncSnapshot(
             controller.snapshot(),
         )));
-    }
     let builder = thread::Builder::new().name("vane-settings".to_owned());
     let spawned = builder.spawn(move || {
-        run_settings_pump(controller, rx, platform.registrar, commander, updater);
+        run_settings_pump(controller, rx, platform.registrar, deps);
     });
     if let Err(error) = spawned {
         tracing::warn!(%error, "could not spawn settings pump thread");
     }
 }
 
-fn run_settings_pump(
-    mut controller: SettingsController,
-    rx: mpsc::Receiver<SettingsMsg>,
-    mut registrar: AppHotkeyRegistrar,
+fn start_dispatch_pump(
+    rx: mpsc::Receiver<ActionRequest>,
+    dispatcher: ActionDispatcher,
     commander: HostCommander,
     updater: PanelUpdater,
+    settings_tx: SyncSender<SettingsMsg>,
+    on_rescan: Arc<dyn Fn() + Send + Sync>,
 ) {
-    let index = IndexClient::service();
-    let local = LocalFiles::new(ApprovedRoots::new(&controller.settings().roots));
-    let router = FileRouter::new(index, local);
-
-    while let Ok(msg) = rx.recv() {
-        match msg {
-            SettingsMsg::Command(cmd) => {
-                let mut effects = controller.apply_command(cmd, &mut registrar);
-                if effects.refresh_index {
-                    let coverage = router.refresh_status();
-                    let status = controller.update_coverage(&coverage);
-                    effects.snapshot.index_status = status;
-                    let _ =
-                        updater.try_send(PanelUpdate::Status(coverage_to_panel_status(&coverage)));
-                }
-                if effects.appearance_changed {
-                    let _ = commander
-                        .try_send(HostCommand::AppearanceChanged(effects.snapshot.appearance));
-                }
-                let _ = commander.try_send(HostCommand::Workbench(WorkbenchUpdate::SyncSnapshot(
-                    effects.snapshot,
-                )));
-            }
-            #[cfg(windows)]
-            SettingsMsg::Accessibility(a11y) => {
-                let _ = controller.update_accessibility(a11y);
-                let _ = commander.try_send(HostCommand::AccessibilityChanged(a11y));
-            }
-        }
+    let builder = thread::Builder::new().name("vane-dispatch".to_owned());
+    let spawned = builder.spawn(move || {
+        run_dispatch_pump(rx, dispatcher, commander, updater, settings_tx, on_rescan);
+    });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "could not spawn action dispatch thread");
     }
 }
 
-fn coverage_to_panel_status(coverage: &crate::local::CoverageStatus) -> PanelStatus {
-    match *coverage {
-        crate::local::CoverageStatus::Online {
-            files,
-            building: Some(percent),
-            ..
-        } => {
-            let _ = files;
-            PanelStatus::IndexBuilding { percent }
-        }
-        crate::local::CoverageStatus::Online {
-            files,
-            building: None,
-            ..
-        } => PanelStatus::IndexReady { files },
-        crate::local::CoverageStatus::BusyTemporary
-        | crate::local::CoverageStatus::LocalFallbackOffline { .. }
-        | crate::local::CoverageStatus::LocalFallbackAccountUnavailable { .. }
-        | crate::local::CoverageStatus::LocalFallbackDegraded { .. } => PanelStatus::Offline,
+fn start_preview_pump(rx: mpsc::Receiver<PreviewRequest>, updater: PanelUpdater) {
+    let builder = thread::Builder::new().name("vane-preview-pump".to_owned());
+    let spawned = builder.spawn(move || run_preview_pump(rx, updater));
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "could not spawn preview pump thread");
+    }
+}
+
+fn start_search_pump(
+    rx: mpsc::Receiver<SearchMsg>,
+    provider: Arc<dyn crate::search::SearchProvider>,
+    file_router: Arc<FileRouter>,
+    initial_toggles: crate::settings::ProviderToggles,
+    updater: PanelUpdater,
+) {
+    let builder = thread::Builder::new().name("vane-search-pump".to_owned());
+    let spawned = builder.spawn(move || {
+        run_search_pump(rx, provider, file_router, initial_toggles, updater);
+    });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "could not spawn search pump thread");
     }
 }
 
@@ -408,123 +511,6 @@ impl WindowHost for FallbackHost {
 
     fn starts_hidden(&self) -> bool {
         false
-    }
-}
-
-struct QueryRequest {
-    revision: Revision,
-    raw: String,
-    scope: Scope,
-}
-
-/// Built-in default provider until index, local, and app/window providers attach in later atoms.
-///
-/// `SearchCoordinator`'s calculator worker still evaluates live expressions (`= 1920 * 1080 / 16`).
-struct IdleProvider;
-
-impl SearchProvider for IdleProvider {
-    fn search(&self, _intent: &Intent, _cancel: &AtomicBool, _emit: &mut dyn FnMut(SearchPatch)) {}
-}
-
-fn start_dispatch_pump(
-    rx: mpsc::Receiver<ActionRequest>,
-    commander: HostCommander,
-    updater: PanelUpdater,
-) {
-    let builder = thread::Builder::new().name("vane-dispatch".to_owned());
-    let spawned = builder.spawn(move || run_dispatch_pump(rx, commander, updater));
-    if let Err(error) = spawned {
-        tracing::warn!(%error, "could not spawn action dispatch thread");
-    }
-}
-
-fn run_dispatch_pump(
-    rx: mpsc::Receiver<ActionRequest>,
-    commander: HostCommander,
-    updater: PanelUpdater,
-) {
-    let dispatcher = ActionDispatcher::system(None);
-    while let Ok(request) = rx.recv() {
-        match dispatcher.dispatch(&request) {
-            Ok(DispatchOutcome::Dismiss) => {
-                let _ = commander.try_send(vane_ui::summon::HostCommand::Dismiss);
-            }
-            Ok(DispatchOutcome::Copied { notice_l10n_key }) => {
-                let _ = updater.try_send(PanelUpdate::Notice(vane_ui::l10n::text(notice_l10n_key)));
-            }
-            Ok(DispatchOutcome::Command(Command::Quit)) => {
-                let _ = commander.try_send(vane_ui::summon::HostCommand::Quit);
-            }
-            Ok(DispatchOutcome::Command(_)) => {
-                let _ = commander.try_send(vane_ui::summon::HostCommand::Dismiss);
-            }
-            Err(error) => {
-                tracing::warn!(%error, action = ?request.action, "action dispatch failed");
-            }
-        }
-    }
-}
-
-fn start_preview_pump(rx: mpsc::Receiver<PreviewRequest>, updater: PanelUpdater) {
-    let builder = thread::Builder::new().name("vane-preview-pump".to_owned());
-    let spawned = builder.spawn(move || run_preview_pump(rx, updater));
-    if let Err(error) = spawned {
-        tracing::warn!(%error, "could not spawn preview pump thread");
-    }
-}
-
-fn run_preview_pump(rx: mpsc::Receiver<PreviewRequest>, updater: PanelUpdater) {
-    let sink = Arc::new(move |reply| {
-        let _ = updater.try_send(PanelUpdate::Preview(reply));
-    });
-    let Ok(mut loader) =
-        PreviewLoader::with_options(Arc::new(SystemPlaceholderDetector), Some(sink))
-    else {
-        tracing::warn!("could not start background PreviewLoader");
-        return;
-    };
-    while let Ok(first) = rx.recv() {
-        let mut latest = first;
-        while let Ok(newer) = rx.try_recv() {
-            latest = newer;
-        }
-        loader.handle_request(latest);
-    }
-}
-
-fn start_search_pump(rx: mpsc::Receiver<QueryRequest>, updater: PanelUpdater) {
-    let builder = thread::Builder::new().name("vane-search-pump".to_owned());
-    let spawned = builder.spawn(move || run_search_pump(rx, updater));
-    if let Err(error) = spawned {
-        tracing::warn!(%error, "could not spawn search pump thread");
-    }
-}
-
-fn run_search_pump(rx: mpsc::Receiver<QueryRequest>, updater: PanelUpdater) {
-    let Ok(mut coordinator) = SearchCoordinator::new(Arc::new(IdleProvider)) else {
-        tracing::warn!("could not start background SearchCoordinator");
-        return;
-    };
-    let mut active_ui_revision = Revision(0);
-    loop {
-        while let Ok(req) = rx.try_recv() {
-            active_ui_revision = req.revision;
-            let _ = coordinator.submit(&req.raw, req.scope);
-        }
-        if coordinator.wait_next(COORDINATOR_WAIT_SLICE) && active_ui_revision.0 > 0 {
-            let _ = updater.try_send(PanelUpdate::Results {
-                revision: active_ui_revision,
-                results: coordinator.results().clone(),
-            });
-        }
-        if !coordinator.is_settled() {
-            continue;
-        }
-        let Ok(req) = rx.recv() else {
-            break;
-        };
-        active_ui_revision = req.revision;
-        let _ = coordinator.submit(&req.raw, req.scope);
     }
 }
 

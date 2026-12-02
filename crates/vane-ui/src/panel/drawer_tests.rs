@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::prelude::*;
@@ -14,10 +15,11 @@ use gpui_kit::{
 };
 use vane_core::actions::{ActionId, ActionRequest, ActionTarget};
 use vane_core::instant::evaluate_live;
-use vane_core::query::{Revision, Scope, TargetId, WindowId};
+use vane_core::query::{Revision, Scope, TargetId, WindowId, WindowTarget};
 use vane_core::rank::{Candidate, Kind, Launch, SOURCE_CAP, Section, Target, rank_candidates};
 
-use super::{Panel, PanelConfig, PanelEvent, PanelStatus, init};
+use super::{Panel, PanelConfig, PanelEvent, PanelStatus, RowClickTarget, init};
+use crate::l10n;
 use crate::theme::{
     Appearance, BackdropPreference, SystemAccessibility, ThemeChoice, metrics, prepare_theme,
 };
@@ -27,6 +29,7 @@ struct DrawerHarness {
     panel: Entity<Panel>,
     events: Rc<RefCell<Vec<PanelEvent>>>,
     actions: Arc<Mutex<Vec<ActionRequest>>>,
+    accept_actions: Arc<AtomicBool>,
 }
 
 fn open_drawer_panel(
@@ -42,17 +45,23 @@ fn open_drawer_panel(
         accessibility: SystemAccessibility::default(),
     };
     let actions: Arc<Mutex<Vec<ActionRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let accept_actions = Arc::new(AtomicBool::new(true));
     let events: Rc<RefCell<Vec<PanelEvent>>> = Rc::default();
 
     let action_sink = Arc::clone(&actions);
+    let accept_flag = Arc::clone(&accept_actions);
     let config = PanelConfig {
         appearance,
         status: PanelStatus::Ready,
         on_action: Some(Arc::new(move |request| {
+            if !accept_flag.load(Ordering::Acquire) {
+                return false;
+            }
             action_sink
                 .lock()
                 .expect("action sink lock")
                 .push(request.clone());
+            true
         })),
         ..PanelConfig::default()
     };
@@ -85,6 +94,7 @@ fn open_drawer_panel(
         panel,
         events,
         actions,
+        accept_actions,
     };
     harness.settle(cx);
     harness
@@ -220,7 +230,7 @@ fn sample_candidates() -> Vec<Candidate> {
             detail: "notes".into(),
             keywords: "report".into(),
             badge: "Window".into(),
-            target: Target::Window(WindowId(901)),
+            target: Target::Window(WindowTarget::from_hwnd(WindowId(901))),
         },
     ]
 }
@@ -487,4 +497,123 @@ fn drawer_fits_narrow_and_desktop_widths_in_light_and_dark_themes(cx: &mut TestA
             assert!(first_row.size.height > px(0.0));
         }
     }
+}
+
+#[gpui_kit::test]
+fn copy_actions_do_not_write_ui_clipboard_or_announce_success_before_worker_and_surface_queue_full(
+    cx: &mut TestAppContext,
+) {
+    let app = open_drawer_panel(cx, ThemeChoice::Dark, metrics::WIDTH, metrics::HEIGHT);
+    app.type_text("report", cx);
+    feed_candidates(&app, "report", &sample_candidates(), cx);
+
+    // CopyPath & CopyFile dispatch to worker without optimistic success notice or UI clipboard write.
+    app.press("ctrl-shift-c", cx);
+    assert_eq!(
+        app.read(cx, |panel, _| panel.notice().map(str::to_owned)),
+        None
+    );
+    assert_eq!(cx.read_from_clipboard(), None);
+
+    // CopyEquation dispatches to worker without touching GPUI clipboard or optimistic notice.
+    app.update(cx, |panel, window, cx| {
+        panel.set_query("= 6 * 7", window, cx);
+    });
+    let calc_rev = app.revision(cx);
+    let answer = evaluate_live("6 * 7").expect("calc answer");
+    app.update(cx, |panel, _, cx| {
+        let _ = panel.apply_answer(calc_rev, Some(answer), cx);
+    });
+    app.press("tab", cx);
+    app.press("down", cx);
+    app.press("enter", cx);
+    assert_eq!(cx.read_from_clipboard(), None);
+    assert_eq!(
+        app.read(cx, |panel, _| panel.notice().map(str::to_owned)),
+        None
+    );
+
+    // When the background dispatch queue is full (on_action returns false), surface visible error.
+    app.clear_dispatched();
+    app.accept_actions.store(false, Ordering::Release);
+    app.press("enter", cx);
+    assert!(app.dispatched().is_empty());
+    assert_eq!(
+        app.read(cx, |panel, _| panel.notice().map(str::to_owned))
+            .as_deref(),
+        Some(l10n::text("action-dispatch-busy").as_str())
+    );
+}
+
+#[gpui_kit::test]
+fn stale_double_click_never_activates_newly_replaced_row_in_same_slot(cx: &mut TestAppContext) {
+    let app = open_drawer_panel(cx, ThemeChoice::Dark, metrics::WIDTH, metrics::HEIGHT);
+    app.type_text("report", cx);
+
+    let original_id = TargetId::for_path(PathBuf::from("docs/original.md").as_path());
+    let original_batch = vec![Candidate {
+        id: original_id.clone(),
+        section: Section::Files,
+        kind: Kind::File,
+        title: "original.md".into(),
+        detail: "docs".into(),
+        keywords: String::new(),
+        badge: "MD".into(),
+        target: Target::Path(PathBuf::from("docs/original.md")),
+    }];
+    feed_candidates(&app, "report", &original_batch, cx);
+    let rendered_rev = app.revision(cx);
+
+    // Background update replaces slot 0 with a different file before double-click fires.
+    let replacement_id = TargetId::for_path(PathBuf::from("docs/replacement.md").as_path());
+    let replacement_batch = vec![Candidate {
+        id: replacement_id.clone(),
+        section: Section::Files,
+        kind: Kind::File,
+        title: "replacement.md".into(),
+        detail: "docs".into(),
+        keywords: String::new(),
+        badge: "MD".into(),
+        target: Target::Path(PathBuf::from("docs/replacement.md")),
+    }];
+    feed_candidates(&app, "report", &replacement_batch, cx);
+    app.clear_dispatched();
+
+    let accepted = app.update(cx, |panel, window, cx| {
+        panel.handle_row_click(
+            RowClickTarget {
+                slot_index: 0,
+                revision: rendered_rev,
+                target_id: original_id,
+            },
+            2,
+            window,
+            cx,
+        )
+    });
+    assert!(
+        !accepted,
+        "double-click bound to replaced row ID must be rejected"
+    );
+    assert!(
+        app.dispatched().is_empty(),
+        "stale slot double-click must never activate the replacement row"
+    );
+
+    // Now advance revision and replay a double-click with the stale revision -> also rejected.
+    app.type_text("2", cx);
+    let stale_rev_accepted = app.update(cx, |panel, window, cx| {
+        panel.handle_row_click(
+            RowClickTarget {
+                slot_index: 0,
+                revision: rendered_rev,
+                target_id: replacement_id,
+            },
+            2,
+            window,
+            cx,
+        )
+    });
+    assert!(!stale_rev_accepted);
+    assert!(app.dispatched().is_empty());
 }

@@ -12,7 +12,7 @@ use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use crate::instant::Answer;
-use crate::query::{Command, Intent, Scope, TargetId, WindowId, effective_scope};
+use crate::query::{Command, Intent, Scope, TargetId, WindowTarget, effective_scope};
 
 /// Default per-source row cap so scope counts can display `200+`.
 pub const SOURCE_CAP: usize = 200;
@@ -82,8 +82,8 @@ pub enum Target {
     Path(PathBuf),
     /// Installed application.
     App(Launch),
-    /// Open top-level window.
-    Window(WindowId),
+    /// Open top-level window carrying full snapshot identity and catalog lifetime token.
+    Window(WindowTarget),
     /// Built-in launcher command.
     Command(Command),
     /// Specific matched line inside a file.

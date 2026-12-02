@@ -4,7 +4,7 @@
 //! instant answer) so background result updates can never execute an action against a
 //! replaced or stale row, while keeping keyboard focus anchored on the search input.
 
-use gpui_kit::{ClipboardItem, Context, Window};
+use gpui_kit::{Context, Window};
 use vane_core::actions::{
     ActionId, ActionRequest, ActionSpec, ActionTarget, actions_for_slot, is_action_valid_for_item,
     is_action_valid_for_slot, primary_action_for_slot, secondary_action_for_slot,
@@ -335,34 +335,25 @@ impl Panel {
             target: target.clone(),
         };
 
-        self.apply_local_action_feedback(&request, cx);
-        if let Some(sink) = &self.on_action {
-            sink(&request);
+        // Background worker is the sole clipboard writer and reports success via `PanelUpdate::Notice`.
+        // Surface queue saturation/worker unavailability immediately without optimistic success copy.
+        if let Some(sink) = &self.on_action
+            && !sink(&request)
+        {
+            self.status_notice = Some(l10n::text("action-dispatch-busy"));
+            cx.notify();
+            self.focus_input(window, cx);
+            return false;
         }
         cx.emit(PanelEvent::Action(request));
+        if let ActionTarget::Answer(answer) = &target
+            && action == ActionId::CopyAnswer
+        {
+            self.emit_answer_copy_event(self.revision, answer.copy.clone(), cx);
+        }
         self.emit_legacy_activation_compat(action, secondary, target, cx);
         self.focus_input(window, cx);
         true
-    }
-
-    fn apply_local_action_feedback(&mut self, request: &ActionRequest, cx: &mut Context<Self>) {
-        if let ActionTarget::Answer(answer) = &request.target {
-            match request.action {
-                ActionId::CopyAnswer => {
-                    self.emit_answer_copy(request.revision, answer.copy.clone(), cx);
-                }
-                ActionId::CopyEquation => {
-                    let eq = format!("{} = {}", answer.input, answer.result);
-                    cx.write_to_clipboard(ClipboardItem::new_string(eq));
-                    self.status_notice = Some(l10n::text("action-copied-equation"));
-                    cx.notify();
-                }
-                _ => {}
-            }
-        } else if let Some(key) = request.action.copied_notice_l10n_key() {
-            self.status_notice = Some(l10n::text(key));
-            cx.notify();
-        }
     }
 
     fn emit_legacy_activation_compat(

@@ -617,6 +617,48 @@ mod resident_store {
         assert_eq!(shared_removes.load(Ordering::SeqCst), 1);
     }
 
+    #[test]
+    fn tray_modal_menu_allows_nested_reentry_and_handles_destroy_without_aliasing_ub() {
+        use std::cell::RefCell;
+        use vane_app::resident::run_modal_menu_without_borrow;
+
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&dispatched);
+        let controller = TrayController::new(FakeTrayBackend::default(), "Vane", move |cmd| {
+            sink.lock().expect("dispatched").push(cmd);
+        })
+        .expect("init modal tray");
+        let slot = RefCell::new(Some(controller));
+
+        let chosen = run_modal_menu_without_borrow(&slot, || {
+            let mut guard = slot
+                .try_borrow_mut()
+                .expect("no outer borrow held across modal menu");
+            guard
+                .as_mut()
+                .expect("controller live")
+                .handle_taskbar_created()
+                .expect("nested TaskbarCreated succeeds");
+            Some(TrayCommand::Settings)
+        });
+        assert_eq!(chosen, Some(TrayCommand::Settings));
+        assert_eq!(
+            *dispatched.lock().expect("dispatched"),
+            vec![TrayCommand::Settings]
+        );
+        assert_eq!(slot.borrow().as_ref().expect("live").readd_count(), 1);
+
+        let after_destroy = run_modal_menu_without_borrow(&slot, || {
+            let _ = slot.borrow_mut().take();
+            Some(TrayCommand::Quit)
+        });
+        assert_eq!(after_destroy, None);
+        assert_eq!(
+            *dispatched.lock().expect("dispatched"),
+            vec![TrayCommand::Settings]
+        );
+    }
+
     // ---------------------------------------------------------------------------
     // 3. Atomic settings store & corrupt file preservation tests
     // ---------------------------------------------------------------------------
@@ -924,7 +966,7 @@ mod resident_store {
                 attempted,
                 kept,
                 source: HotkeyRegError::AlreadyRegistered,
-            }) if attempted == conflicted && kept == initial
+            }) if attempted == conflicted && kept == Some(initial)
         ));
         assert_eq!(rebinder.active_binding(), initial);
         assert_eq!(registrar.active.get(&initial_handle), Some(&initial));
@@ -1022,7 +1064,7 @@ mod resident_store {
         assert!(matches!(
             err,
             Err(RebindError::PersistFailed { attempted, kept, .. })
-                if attempted == candidate && kept == initial
+                if attempted == candidate && kept == Some(initial)
         ));
 
         // Verify replacement slot was registered and rolled back while old handle stayed live!

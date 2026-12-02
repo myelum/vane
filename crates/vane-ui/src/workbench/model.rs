@@ -217,8 +217,11 @@ impl WorkbenchProviderToggles {
 }
 
 /// Live index connection and local fallback state rendered in the Index status card.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum WorkbenchIndexStatus {
+    /// Initial state before the first status probe completes on Workbench open.
+    #[default]
+    Checking,
     /// Connected to the background index service.
     Online {
         /// Indexed file count across healthy volumes.
@@ -249,12 +252,6 @@ pub enum WorkbenchIndexStatus {
     },
 }
 
-impl Default for WorkbenchIndexStatus {
-    fn default() -> Self {
-        Self::Offline { roots: 0 }
-    }
-}
-
 /// Visible notice surfaced when `launch.toml` was corrupt on load and renamed aside untouched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CorruptStoreNotice {
@@ -279,20 +276,20 @@ pub enum HotkeyRebindFeedback {
     Failed {
         /// Candidate shortcut that failed.
         attempted: String,
-        /// Working shortcut that remained active.
-        kept: String,
-        /// Underlying failure explanation.
+        /// Working shortcut that remained active, or `None` when no shortcut is registered.
+        kept: Option<String>,
+        /// Localized failure explanation.
         detail: String,
     },
 }
 
 /// Complete Workbench state snapshot synchronized between `vane-app` and `vane-ui`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkbenchSnapshot {
     /// Active theme polarity, backdrop, reduced motion, and OS accessibility flags.
     pub appearance: Appearance,
-    /// Currently active working global summon shortcut chord.
-    pub active_hotkey: String,
+    /// Currently registered global summon shortcut chord, or `None` when unavailable.
+    pub active_hotkey: Option<String>,
     /// Inline status for the latest hotkey rebind attempt.
     pub hotkey_feedback: HotkeyRebindFeedback,
     /// Per-provider search toggles persisted in `launch.toml`.
@@ -303,20 +300,6 @@ pub struct WorkbenchSnapshot {
     pub corrupt_store: Option<CorruptStoreNotice>,
     /// Visible error message if an atomic settings save failed.
     pub persistence_error: Option<String>,
-}
-
-impl Default for WorkbenchSnapshot {
-    fn default() -> Self {
-        Self {
-            appearance: Appearance::default(),
-            active_hotkey: crate::summon::PREFERRED_HOTKEY_LABEL.to_owned(),
-            hotkey_feedback: HotkeyRebindFeedback::Idle,
-            providers: WorkbenchProviderToggles::default(),
-            index_status: WorkbenchIndexStatus::default(),
-            corrupt_store: None,
-            persistence_error: None,
-        }
-    }
 }
 
 /// Typed user command emitted from the Workbench UI to `vane-app`'s settings controller.
@@ -354,8 +337,8 @@ pub enum WorkbenchUpdate {
     Accessibility(SystemAccessibility),
     /// Apply the outcome of a transactional hotkey rebind attempt.
     HotkeyResult {
-        /// Working shortcut currently active (unchanged on failure).
-        active: String,
+        /// Working shortcut currently active, or `None` when unregistered/unavailable.
+        active: Option<String>,
         /// Inline status feedback describing success or failure.
         feedback: HotkeyRebindFeedback,
     },

@@ -226,6 +226,122 @@ impl FileRouter {
         self.apply_link_status(&link)
     }
 
+    /// Probe index service status and immediately release the pipe handle afterward.
+    pub fn probe_status_and_release(&self) -> CoverageStatus {
+        let link = self.index.probe_status_and_release();
+        self.apply_link_status(&link)
+    }
+
+    /// Search files and folders respecting explicit `use_index` and `use_local` provider toggles.
+    pub fn search_files_with_toggles(
+        &self,
+        terms: &FileTerms,
+        use_index: bool,
+        use_local: bool,
+        cancel: &AtomicBool,
+    ) -> FileSearchReply {
+        if cancel.load(Ordering::Acquire) {
+            return FileSearchReply {
+                hits: Vec::new(),
+                source: FileSource::Cancelled,
+                coverage: self.coverage(),
+                cancelled: true,
+            };
+        }
+        if terms.is_empty() || (!use_index && !use_local) {
+            return FileSearchReply {
+                hits: Vec::new(),
+                source: FileSource::Index,
+                coverage: self.coverage(),
+                cancelled: false,
+            };
+        }
+        if !use_index {
+            return self.run_local_fallback(terms, cancel, |roots, truncated| {
+                CoverageStatus::LocalFallbackOffline { roots, truncated }
+            });
+        }
+        if use_local {
+            return self.search_files(terms, cancel);
+        }
+        self.search_index_only(terms, cancel)
+    }
+
+    fn search_index_only(&self, terms: &FileTerms, cancel: &AtomicBool) -> FileSearchReply {
+        let request = Request::from_search_terms(&terms.words, &terms.extensions);
+        let cancel_fn = || cancel.load(Ordering::Acquire);
+        let roots = self.local.roots().len();
+        match self.index.search(&request, &cancel_fn) {
+            IndexAnswer::Hits {
+                hits,
+                status,
+                unknown_revision,
+            } => self.handle_online_hits(hits, &status, unknown_revision, cancel),
+            IndexAnswer::Degraded { status, .. } => {
+                let coverage = CoverageStatus::LocalFallbackDegraded {
+                    roots,
+                    truncated: false,
+                    degraded_volumes: count_degraded_volumes(&status),
+                };
+                self.set_coverage(coverage.clone());
+                FileSearchReply {
+                    hits: Vec::new(),
+                    source: FileSource::Index,
+                    coverage,
+                    cancelled: false,
+                }
+            }
+            IndexAnswer::Offline => {
+                let coverage = CoverageStatus::LocalFallbackOffline {
+                    roots,
+                    truncated: false,
+                };
+                self.set_coverage(coverage.clone());
+                FileSearchReply {
+                    hits: Vec::new(),
+                    source: FileSource::Index,
+                    coverage,
+                    cancelled: false,
+                }
+            }
+            IndexAnswer::AccountUnavailable => {
+                let coverage = CoverageStatus::LocalFallbackAccountUnavailable {
+                    roots,
+                    truncated: false,
+                };
+                self.set_coverage(coverage.clone());
+                FileSearchReply {
+                    hits: Vec::new(),
+                    source: FileSource::Index,
+                    coverage,
+                    cancelled: false,
+                }
+            }
+            IndexAnswer::Busy => {
+                let coverage = CoverageStatus::BusyTemporary;
+                self.set_coverage(coverage.clone());
+                FileSearchReply {
+                    hits: Vec::new(),
+                    source: FileSource::Busy,
+                    coverage,
+                    cancelled: false,
+                }
+            }
+            IndexAnswer::Cancelled => FileSearchReply {
+                hits: Vec::new(),
+                source: FileSource::Cancelled,
+                coverage: self.coverage(),
+                cancelled: true,
+            },
+            IndexAnswer::RequestExceedsLimits => FileSearchReply {
+                hits: Vec::new(),
+                source: FileSource::Index,
+                coverage: self.coverage(),
+                cancelled: false,
+            },
+        }
+    }
+
     /// Search files and folders, routing offline, account-unavailable, and degraded states
     /// to visibly labelled local fallback coverage while preserving empty online results.
     pub fn search_files(&self, terms: &FileTerms, cancel: &AtomicBool) -> FileSearchReply {

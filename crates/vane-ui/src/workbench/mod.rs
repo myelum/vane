@@ -95,6 +95,11 @@ impl WorkbenchWindowSlot {
             self.open_window = None;
         }
 
+        // Probe live index status on Workbench open rather than initially asserting "offline".
+        if let Some(cb) = &self.on_command {
+            cb(WorkbenchCommand::RefreshIndexStatus);
+        }
+
         let config = WorkbenchConfig {
             initial: self.snapshot.clone(),
             on_command: self.on_command.clone(),

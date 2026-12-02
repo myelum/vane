@@ -1,11 +1,14 @@
 //! Minimal audited clipboard writer for `CF_HDROP` file drops and `CF_UNICODETEXT`.
 //!
 //! Encodes Win32 `DROPFILES` buffers (`pFiles = 20`, `fWide = 1`, NUL-separated UTF-16LE paths
-//! with double-NUL terminator) and UTF-16LE text payloads without external shell crates.
-//! Every Win32 clipboard and global memory handle is managed by an RAII guard that transfers
-//! `HGLOBAL` ownership to Windows strictly upon `SetClipboardData` success.
+//! with double-NUL terminator) and UTF-16LE text payloads with bounded streaming caps.
+//! Every Win32 clipboard owner window, clipboard lock, and `HGLOBAL` allocation is managed
+//! with strict RAII teardown (`CloseClipboard` before `DestroyWindow`, `HGLOBAL` transferred
+//! to Windows strictly upon `SetClipboardData` success).
 
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 use thiserror::Error;
 
@@ -14,6 +17,10 @@ pub const DROPFILES_HEADER_SIZE: usize = 20;
 
 /// Upper bound on encoded clipboard payloads (16 MiB) to prevent runaway allocations.
 pub const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
+
+const OPEN_RETRIES: usize = 5;
+#[cfg(windows)]
+const OPEN_RETRY_DELAY: Duration = Duration::from_millis(10);
 
 /// Typed error returned when encoding or writing a clipboard payload fails.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -30,6 +37,12 @@ pub enum ClipboardError {
     /// Encoded payload exceeded [`MAX_CLIPBOARD_BYTES`].
     #[error("clipboard payload exceeds maximum allowed size")]
     PayloadTooLarge,
+    /// Creating a message-only Win32 owner window for `OpenClipboard` failed.
+    #[error("failed to create clipboard owner window (code {code})")]
+    OwnerWindowFailed {
+        /// Win32 `GetLastError` code.
+        code: u32,
+    },
     /// Win32 `GlobalAlloc` returned null.
     #[error("failed to allocate global clipboard memory")]
     AllocationFailed,
@@ -70,42 +83,16 @@ pub trait ClipboardWriter: Send + Sync + 'static {
 
 /// Encode `paths` into a Win32 `CF_HDROP` (`DROPFILES`) little-endian binary buffer.
 ///
-/// Layout:
-/// - Bytes `0..4`: `pFiles = 20` (`u32` LE)
-/// - Bytes `4..8`: `pt.x = 0` (`i32` LE)
-/// - Bytes `8..12`: `pt.y = 0` (`i32` LE)
-/// - Bytes `12..16`: `fNC = 0` (`i32` LE)
-/// - Bytes `16..20`: `fWide = 1` (`i32` LE)
-/// - Bytes `20..`: UTF-16LE code units for each path followed by `0x0000`, ending with a second `0x0000`.
+/// Enforces [`MAX_CLIPBOARD_BYTES`] incrementally while encoding UTF-16 code units so
+/// oversized inputs never allocate unbounded buffers.
 pub fn encode_cf_hdrop(paths: &[PathBuf]) -> Result<Vec<u8>, ClipboardError> {
     if paths.is_empty() {
         return Err(ClipboardError::EmptyFileList);
     }
 
-    let mut units: Vec<u16> = Vec::new();
-    for path in paths {
-        let encoded = encode_path_utf16(path)?;
-        let next_units = units
-            .len()
-            .checked_add(encoded.len())
-            .and_then(|n| n.checked_add(1))
-            .ok_or(ClipboardError::PayloadTooLarge)?;
-        let projected_bytes = next_units
-            .checked_add(1)
-            .and_then(|n| n.checked_mul(2))
-            .and_then(|n| n.checked_add(DROPFILES_HEADER_SIZE))
-            .ok_or(ClipboardError::PayloadTooLarge)?;
-        if projected_bytes > MAX_CLIPBOARD_BYTES {
-            return Err(ClipboardError::PayloadTooLarge);
-        }
-        units.extend_from_slice(&encoded);
-        units.push(0);
-    }
-    // Final NUL produces the double-NUL terminator required by CF_HDROP.
-    units.push(0);
-
-    let total_bytes = DROPFILES_HEADER_SIZE + units.len() * 2;
-    let mut out = Vec::with_capacity(total_bytes);
+    // Reserve 2 bytes for the final NUL of the double-NUL terminator.
+    let max_before_final_nul = MAX_CLIPBOARD_BYTES.saturating_sub(2);
+    let mut out = Vec::with_capacity(DROPFILES_HEADER_SIZE + 64);
     let header_size_u32 =
         u32::try_from(DROPFILES_HEADER_SIZE).map_err(|_| ClipboardError::PayloadTooLarge)?;
     out.extend_from_slice(&header_size_u32.to_le_bytes()); // pFiles
@@ -113,48 +100,184 @@ pub fn encode_cf_hdrop(paths: &[PathBuf]) -> Result<Vec<u8>, ClipboardError> {
     out.extend_from_slice(&0i32.to_le_bytes()); // pt.y
     out.extend_from_slice(&0i32.to_le_bytes()); // fNC
     out.extend_from_slice(&1i32.to_le_bytes()); // fWide = TRUE
-    for unit in units {
-        out.extend_from_slice(&unit.to_le_bytes());
+
+    for path in paths {
+        append_bounded_path_utf16(path, max_before_final_nul, &mut out)?;
+        // Per-path NUL terminator.
+        push_bounded_u16(0, max_before_final_nul, &mut out)?;
     }
+    // Second NUL completes the double-NUL terminator required by CF_HDROP.
+    out.extend_from_slice(&0u16.to_le_bytes());
     Ok(out)
 }
 
 /// Encode `text` into a NUL-terminated UTF-16LE buffer suitable for `CF_UNICODETEXT`.
+///
+/// Enforces [`MAX_CLIPBOARD_BYTES`] incrementally while encoding UTF-16 code units.
 pub fn encode_cf_unicodetext(text: &str) -> Result<Vec<u8>, ClipboardError> {
-    if text.contains('\0') {
-        return Err(ClipboardError::InvalidText);
-    }
-    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let byte_len = units
+    let max_before_nul = MAX_CLIPBOARD_BYTES.saturating_sub(2);
+    let initial_cap = text
         .len()
-        .checked_mul(2)
-        .ok_or(ClipboardError::PayloadTooLarge)?;
-    if byte_len > MAX_CLIPBOARD_BYTES {
-        return Err(ClipboardError::PayloadTooLarge);
+        .saturating_mul(2)
+        .saturating_add(2)
+        .min(MAX_CLIPBOARD_BYTES);
+    let mut out = Vec::with_capacity(initial_cap);
+    for unit in text.encode_utf16() {
+        if unit == 0 {
+            return Err(ClipboardError::InvalidText);
+        }
+        push_bounded_u16(unit, max_before_nul, &mut out)?;
     }
-    let mut out = Vec::with_capacity(byte_len);
-    for unit in units {
-        out.extend_from_slice(&unit.to_le_bytes());
-    }
+    out.extend_from_slice(&0u16.to_le_bytes());
     Ok(out)
 }
 
-fn encode_path_utf16(path: &Path) -> Result<Vec<u16>, ClipboardError> {
+fn push_bounded_u16(unit: u16, max_bytes: usize, out: &mut Vec<u8>) -> Result<(), ClipboardError> {
+    if out.len().saturating_add(2) > max_bytes {
+        return Err(ClipboardError::PayloadTooLarge);
+    }
+    out.extend_from_slice(&unit.to_le_bytes());
+    Ok(())
+}
+
+fn append_bounded_path_utf16(
+    path: &Path,
+    max_bytes: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), ClipboardError> {
     if path.as_os_str().is_empty() {
         return Err(ClipboardError::InvalidPath(path.to_path_buf()));
     }
+    let start_len = out.len();
     #[cfg(windows)]
-    let units: Vec<u16> = {
+    {
         use std::os::windows::ffi::OsStrExt;
-        path.as_os_str().encode_wide().collect()
-    };
+        for unit in path.as_os_str().encode_wide() {
+            if unit == 0 {
+                return Err(ClipboardError::InvalidPath(path.to_path_buf()));
+            }
+            push_bounded_u16(unit, max_bytes, out)?;
+        }
+    }
     #[cfg(not(windows))]
-    let units: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
-
-    if units.is_empty() || units.contains(&0) {
+    {
+        for unit in path.to_string_lossy().encode_utf16() {
+            if unit == 0 {
+                return Err(ClipboardError::InvalidPath(path.to_path_buf()));
+            }
+            push_bounded_u16(unit, max_bytes, out)?;
+        }
+    }
+    if out.len() == start_len {
         return Err(ClipboardError::InvalidPath(path.to_path_buf()));
     }
-    Ok(units)
+    Ok(())
+}
+
+/// Low-level clipboard session contract enforcing non-null owner HWND and ordered RAII cleanup.
+pub trait ClipboardSessionOps {
+    /// Native owner window handle (`HWND` on Windows).
+    type Owner: Copy;
+    /// Native global memory handle (`HGLOBAL` on Windows).
+    type Mem: Copy;
+
+    /// Create a valid message-only owner window on the calling thread.
+    fn create_owner(&mut self) -> Result<Self::Owner, u32>;
+
+    /// Destroy the message-only owner window after `close_clipboard`.
+    fn destroy_owner(&mut self, owner: Self::Owner);
+
+    /// Return `true` only when `owner` is a valid non-null window handle.
+    fn is_valid_owner(&self, owner: Self::Owner) -> bool;
+
+    /// Allocate and populate a moveable memory handle from `bytes`.
+    fn alloc_mem(&mut self, bytes: &[u8]) -> Result<Self::Mem, ClipboardError>;
+
+    /// Free an uncommitted memory handle on any error path before `set_clipboard_data` succeeds.
+    fn free_mem(&mut self, mem: Self::Mem);
+
+    /// Open the clipboard associated with the non-null `owner` window.
+    fn open_clipboard(&mut self, owner: Self::Owner) -> Result<(), u32>;
+
+    /// Close the currently open clipboard before destroying `owner`.
+    fn close_clipboard(&mut self);
+
+    /// Empty the open clipboard so `owner` becomes the active clipboard owner.
+    fn empty_clipboard(&mut self) -> Result<(), u32>;
+
+    /// Transfer `mem` ownership to Windows under `format` (only on `Ok(())`).
+    fn set_clipboard_data(&mut self, format: u32, mem: Self::Mem) -> Result<(), u32>;
+}
+
+/// Execute one complete Win32 clipboard write with strict owner-window and handle RAII guarantees.
+///
+/// Guarantees:
+/// 1. `OpenClipboard` is ALWAYS called with a live, non-null message-only owner HWND;
+/// 2. `EmptyClipboard` and `SetClipboardData` run strictly while that owner HWND is alive;
+/// 3. `CloseClipboard` ALWAYS runs BEFORE `DestroyWindow(owner)`;
+/// 4. Allocated `HGLOBAL` memory is freed on every failure path and never freed after `SetClipboardData` succeeds.
+pub fn write_clipboard_with_ops<O: ClipboardSessionOps>(
+    ops: &mut O,
+    format: u32,
+    bytes: &[u8],
+    retry_delay: Duration,
+) -> Result<(), ClipboardError> {
+    let owner = ops
+        .create_owner()
+        .map_err(|code| ClipboardError::OwnerWindowFailed { code })?;
+    if !ops.is_valid_owner(owner) {
+        return Err(ClipboardError::OwnerWindowFailed { code: 0 });
+    }
+
+    let result = write_with_live_owner(ops, owner, format, bytes, retry_delay);
+    ops.destroy_owner(owner);
+    result
+}
+
+fn write_with_live_owner<O: ClipboardSessionOps>(
+    ops: &mut O,
+    owner: O::Owner,
+    format: u32,
+    bytes: &[u8],
+    retry_delay: Duration,
+) -> Result<(), ClipboardError> {
+    let mem = ops.alloc_mem(bytes)?;
+    if let Err(err) = open_clipboard_with_retry(ops, owner, retry_delay) {
+        ops.free_mem(mem);
+        return Err(err);
+    }
+
+    let commit_res = if let Err(code) = ops.empty_clipboard() {
+        Err(ClipboardError::EmptyFailed { code })
+    } else if let Err(code) = ops.set_clipboard_data(format, mem) {
+        Err(ClipboardError::SetDataFailed { code })
+    } else {
+        Ok(())
+    };
+
+    if commit_res.is_err() {
+        ops.free_mem(mem);
+    }
+    ops.close_clipboard();
+    commit_res
+}
+
+fn open_clipboard_with_retry<O: ClipboardSessionOps>(
+    ops: &mut O,
+    owner: O::Owner,
+    retry_delay: Duration,
+) -> Result<(), ClipboardError> {
+    let mut last_code = 0u32;
+    for attempt in 0..OPEN_RETRIES {
+        match ops.open_clipboard(owner) {
+            Ok(()) => return Ok(()),
+            Err(code) => last_code = code,
+        }
+        if attempt + 1 < OPEN_RETRIES && !retry_delay.is_zero() {
+            thread::sleep(retry_delay);
+        }
+    }
+    Err(ClipboardError::OpenFailed { code: last_code })
 }
 
 /// Production Windows clipboard writer using Win32 `OpenClipboard` + `SetClipboardData`.
@@ -198,69 +321,39 @@ impl ClipboardWriter for SystemClipboard {
 #[cfg(windows)]
 mod win32 {
     use std::ptr;
-    use std::thread;
-    use std::time::Duration;
 
-    use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, HGLOBAL};
+    use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, HGLOBAL, HWND};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, HWND_MESSAGE,
+    };
 
-    use super::{ClipboardError, DROPFILES_HEADER_SIZE};
-
-    const OPEN_RETRIES: usize = 5;
-    const OPEN_RETRY_DELAY: Duration = Duration::from_millis(10);
+    use super::{
+        ClipboardError, ClipboardSessionOps, DROPFILES_HEADER_SIZE, OPEN_RETRY_DELAY,
+        write_clipboard_with_ops,
+    };
 
     // Compile-time check that our serialized header length matches Win32 `DROPFILES`.
     const _: () =
         assert!(size_of::<windows_sys::Win32::UI::Shell::DROPFILES>() == DROPFILES_HEADER_SIZE);
 
-    /// RAII guard closing the Windows clipboard on every exit path.
-    struct ClipboardGuard;
+    /// UTF-16LE `"STATIC\0"` built-in Win32 class used for message-only clipboard owner windows.
+    const STATIC_CLASS: [u16; 7] = [
+        b'S' as u16,
+        b'T' as u16,
+        b'A' as u16,
+        b'T' as u16,
+        b'I' as u16,
+        b'C' as u16,
+        0,
+    ];
 
-    fn try_open_clipboard() -> Result<(), u32> {
-        // SAFETY: Passing a null HWND associates the open clipboard with the current task
-        // without requiring an owner window; balanced by `CloseClipboard` in `Drop`.
-        if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
-            return Ok(());
-        }
-        // SAFETY: Reading the thread-local Win32 error code has no preconditions.
-        Err(unsafe { GetLastError() })
-    }
-
-    fn open_clipboard_with_retry() -> Result<ClipboardGuard, ClipboardError> {
-        let mut last_code = 0u32;
-        for attempt in 0..OPEN_RETRIES {
-            match try_open_clipboard() {
-                Ok(()) => return Ok(ClipboardGuard),
-                Err(code) => last_code = code,
-            }
-            if attempt + 1 < OPEN_RETRIES {
-                thread::sleep(OPEN_RETRY_DELAY);
-            }
-        }
-        Err(ClipboardError::OpenFailed { code: last_code })
-    }
-
-    impl ClipboardGuard {
-        fn open() -> Result<Self, ClipboardError> {
-            open_clipboard_with_retry()
-        }
-    }
-
-    impl Drop for ClipboardGuard {
-        fn drop(&mut self) {
-            // SAFETY: `ClipboardGuard` is only constructed after a successful `OpenClipboard`.
-            unsafe {
-                let _ = CloseClipboard();
-            }
-        }
-    }
-
-    /// RAII guard unlocking a locked `HGLOBAL` before `SetClipboardData` or `GlobalFree`.
+    /// RAII guard unlocking a locked `HGLOBAL` before returning or freeing.
     struct GlobalLockGuard {
         handle: HGLOBAL,
         ptr: *mut u8,
@@ -289,64 +382,122 @@ mod win32 {
         }
     }
 
-    /// Owned `GMEM_MOVEABLE` global memory handle freed on drop unless handed to Windows.
-    struct OwnedGlobalMem(HGLOBAL);
+    fn copy_into_hglobal(handle: HGLOBAL, bytes: &[u8]) -> Result<(), ClipboardError> {
+        let lock = GlobalLockGuard::lock(handle)?;
+        // SAFETY: `lock.ptr` points to a writable buffer of `bytes.len()` bytes
+        // disjoint from `bytes`; unlocked when `lock` drops on function exit.
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), lock.ptr, bytes.len());
+        }
+        Ok(())
+    }
 
-    impl OwnedGlobalMem {
-        fn from_bytes(bytes: &[u8]) -> Result<Self, ClipboardError> {
+    struct Win32ClipboardOps;
+
+    impl ClipboardSessionOps for Win32ClipboardOps {
+        type Owner = HWND;
+        type Mem = HGLOBAL;
+
+        fn create_owner(&mut self) -> Result<HWND, u32> {
+            // SAFETY: Creates a thread-owned message-only window (`HWND_MESSAGE`) using the
+            // built-in `STATIC` class so `OpenClipboard` + `EmptyClipboard` establish a valid
+            // non-null clipboard owner as required by `SetClipboardData`.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    STATIC_CLASS.as_ptr(),
+                    ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                )
+            };
+            if hwnd.is_null() {
+                // SAFETY: Reading thread-local Win32 error code has no preconditions.
+                return Err(unsafe { GetLastError() });
+            }
+            Ok(hwnd)
+        }
+
+        fn destroy_owner(&mut self, owner: HWND) {
+            if !owner.is_null() {
+                // SAFETY: `owner` was created on this thread by `create_owner` and clipboard is closed.
+                unsafe {
+                    let _ = DestroyWindow(owner);
+                }
+            }
+        }
+
+        fn is_valid_owner(&self, owner: HWND) -> bool {
+            !owner.is_null()
+        }
+
+        fn alloc_mem(&mut self, bytes: &[u8]) -> Result<HGLOBAL, ClipboardError> {
             // SAFETY: `GlobalAlloc(GMEM_MOVEABLE, len)` returns a non-null handle or null on OOM.
             let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) };
             if handle.is_null() {
                 return Err(ClipboardError::AllocationFailed);
             }
-            let owned = Self(handle);
-            {
-                let lock = GlobalLockGuard::lock(owned.0)?;
-                // SAFETY: `lock.ptr` points to a writable buffer of at least `bytes.len()` bytes
-                // that does not alias `bytes`, and `lock` unlocks before leaving this block.
-                unsafe {
-                    ptr::copy_nonoverlapping(bytes.as_ptr(), lock.ptr, bytes.len());
-                }
+            if let Err(err) = copy_into_hglobal(handle, bytes) {
+                self.free_mem(handle);
+                return Err(err);
             }
-            Ok(owned)
+            Ok(handle)
         }
 
-        fn commit_to_clipboard(mut self, format: u32) -> Result<(), ClipboardError> {
-            // SAFETY: Clipboard is open and emptied by caller; `self.0` is an unlocked valid
-            // `GMEM_MOVEABLE` handle. On non-null return, Windows takes ownership of `self.0`
-            // and we clear `self.0` immediately so `Drop` will never double-free it.
-            let committed = unsafe { SetClipboardData(format, self.0) };
-            if committed.is_null() {
-                // SAFETY: Reading the thread-local Win32 error code has no preconditions.
-                let code = unsafe { GetLastError() };
-                return Err(ClipboardError::SetDataFailed { code });
-            }
-            self.0 = ptr::null_mut();
-            Ok(())
-        }
-    }
-
-    impl Drop for OwnedGlobalMem {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` was allocated by `GlobalAlloc`, is unlocked, and was NOT
-                // transferred to Windows via a successful `SetClipboardData`.
+        fn free_mem(&mut self, mem: HGLOBAL) {
+            if !mem.is_null() {
+                // SAFETY: `mem` was allocated by `GlobalAlloc`, is unlocked, and was not transferred.
                 unsafe {
-                    let _ = GlobalFree(self.0);
+                    let _ = GlobalFree(mem);
                 }
             }
+        }
+
+        fn open_clipboard(&mut self, owner: HWND) -> Result<(), u32> {
+            // SAFETY: `owner` is a live, non-null message-only window created on this thread.
+            if unsafe { OpenClipboard(owner) } != 0 {
+                return Ok(());
+            }
+            // SAFETY: Reading thread-local Win32 error code has no preconditions.
+            Err(unsafe { GetLastError() })
+        }
+
+        fn close_clipboard(&mut self) {
+            // SAFETY: Paired 1:1 with a successful `OpenClipboard` call.
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+
+        fn empty_clipboard(&mut self) -> Result<(), u32> {
+            // SAFETY: Clipboard is open with a valid non-null owner window.
+            if unsafe { EmptyClipboard() } != 0 {
+                return Ok(());
+            }
+            // SAFETY: Reading thread-local Win32 error code has no preconditions.
+            Err(unsafe { GetLastError() })
+        }
+
+        fn set_clipboard_data(&mut self, format: u32, mem: HGLOBAL) -> Result<(), u32> {
+            // SAFETY: Clipboard is open and owned by our non-null message-only window;
+            // `mem` is an unlocked `GMEM_MOVEABLE` handle transferred to Windows on non-null return.
+            if !unsafe { SetClipboardData(format, mem) }.is_null() {
+                return Ok(());
+            }
+            // SAFETY: Reading thread-local Win32 error code has no preconditions.
+            Err(unsafe { GetLastError() })
         }
     }
 
     pub(super) fn write_clipboard_format(format: u32, bytes: &[u8]) -> Result<(), ClipboardError> {
-        let mem = OwnedGlobalMem::from_bytes(bytes)?;
-        let _clipboard = ClipboardGuard::open()?;
-        // SAFETY: Clipboard is held open by `_clipboard`.
-        if unsafe { EmptyClipboard() } == 0 {
-            // SAFETY: Reading the thread-local Win32 error code has no preconditions.
-            let code = unsafe { GetLastError() };
-            return Err(ClipboardError::EmptyFailed { code });
-        }
-        mem.commit_to_clipboard(format)
+        let mut ops = Win32ClipboardOps;
+        write_clipboard_with_ops(&mut ops, format, bytes, OPEN_RETRY_DELAY)
     }
 }

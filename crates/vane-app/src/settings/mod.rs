@@ -9,12 +9,12 @@ pub mod store;
 
 pub use controller::{
     FallbackHotkeyRegistrar, SettingsController, SettingsEffects, coverage_to_workbench_status,
-    toggles_to_workbench,
+    localize_parse_error, localize_reg_error, localize_settings_error, toggles_to_workbench,
 };
 
 pub use rebind::{
     HotkeyBinding, HotkeyHandle, HotkeyKey, HotkeyModifiers, HotkeyParseError, HotkeyRebinder,
-    HotkeyRegError, HotkeyRegistrar, RebindError, RebindOutcome,
+    HotkeyRegError, HotkeyRegistrar, RebindError, RebindOutcome, UnavailableHotkeyRegistrar,
 };
 pub use store::{
     AtomicCommitter, BackdropSetting, LaunchSettings, LoadOutcome, MAX_CONFIGURED_ROOTS,

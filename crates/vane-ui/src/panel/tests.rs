@@ -12,7 +12,7 @@ use gpui_kit::{
     WindowBounds, WindowOptions, px, size,
 };
 use vane_core::instant::evaluate_live;
-use vane_core::query::{Command, Revision, Scope, TargetId, WindowId};
+use vane_core::query::{Command, Revision, Scope, TargetId, WindowId, WindowTarget};
 use vane_core::rank::{
     Candidate, Kind, Launch, MatchRange, SOURCE_CAP, Section, Target, rank_candidates,
 };
@@ -258,7 +258,7 @@ fn sample_candidates() -> Vec<Candidate> {
             detail: "notes.exe".to_owned(),
             keywords: String::new(),
             badge: "Window".to_owned(),
-            target: Target::Window(WindowId(77)),
+            target: Target::Window(WindowTarget::from_hwnd(WindowId(77))),
         },
         Candidate {
             id: TargetId::for_command(Command::CycleTheme),
@@ -530,10 +530,25 @@ fn panel_instant_answer_enter_copies_current_and_refuses_superseded(cx: &mut Tes
     )));
     assert!(app.read(cx, |p, _| p.is_answer_current()));
 
-    // Enter copies the current-revision answer.
+    // Enter dispatches the current-revision answer copy off the UI thread (no GPUI clipboard write
+    // and no optimistic pre-worker success notice).
     app.press("enter", cx);
-    assert_eq!(app.clipboard(cx).as_deref(), Some("129600"));
+    assert_eq!(
+        app.clipboard(cx),
+        None,
+        "UI thread must never write to clipboard directly; worker is sole writer"
+    );
     assert_eq!(app.copied_answers(), vec![(rev1, "129600".to_owned())]);
+    assert_eq!(
+        app.label("footer-notice", cx),
+        None,
+        "UI must not announce copy success before worker returns DispatchOutcome::Copied"
+    );
+
+    // Worker confirmation surfaces the localized notice cleanly.
+    app.update(cx, |panel, _, cx| {
+        panel.show_notice(l10n::text("answer-copied"), cx);
+    });
     assert_eq!(
         app.label("footer-notice", cx).as_deref(),
         Some(l10n::text("answer-copied").as_str())
@@ -558,11 +573,7 @@ fn panel_instant_answer_enter_copies_current_and_refuses_superseded(cx: &mut Tes
         1,
         "superseded answer must never trigger copy sink"
     );
-    assert_eq!(
-        app.clipboard(cx).as_deref(),
-        Some("129600"),
-        "clipboard must remain unchanged by refused superseded copy"
-    );
+    assert_eq!(app.clipboard(cx), None);
 
     // A late answer arriving for stale rev1 must be rejected.
     let stale_late = evaluate_live("1 + 1").expect("stale answer");
@@ -577,7 +588,7 @@ fn panel_instant_answer_enter_copies_current_and_refuses_superseded(cx: &mut Tes
     app.press("enter", cx);
     assert_eq!(app.copied_answers().len(), 1);
 
-    // Fresh rev2 answer arrives -> Enter now copies rev2's value.
+    // Fresh rev2 answer arrives -> Enter now dispatches rev2's value.
     let answer2 = evaluate_live("1920 * 1080 / 16 + 400").expect("rev2 answer");
     assert!(app.update(cx, |panel, _, cx| panel.apply_answer(
         rev2,
@@ -587,7 +598,7 @@ fn panel_instant_answer_enter_copies_current_and_refuses_superseded(cx: &mut Tes
     assert!(app.read(cx, |p, _| p.is_answer_current()));
 
     app.press("enter", cx);
-    assert_eq!(app.clipboard(cx).as_deref(), Some("130000"));
+    assert_eq!(app.clipboard(cx), None);
     assert_eq!(
         app.copied_answers(),
         vec![(rev1, "129600".to_owned()), (rev2, "130000".to_owned()),]

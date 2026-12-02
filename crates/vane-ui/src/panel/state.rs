@@ -3,7 +3,8 @@
 //! Ensures stale older-revision results and superseded instant answers are never applied
 //! or copied, while keyboard navigation keeps text input focus intact.
 
-use gpui_kit::{ClipboardItem, Context, Focusable, Window};
+use gpui_kit::{Context, Focusable, Window};
+use vane_core::actions::{ActionId, ActionRequest, ActionTarget};
 use vane_core::instant::Answer;
 use vane_core::query::{Intent, QueryKey, Revision, Scope, TargetId, parse};
 use vane_core::rank::{Found, Results, Slot, compose};
@@ -252,8 +253,9 @@ impl Panel {
         }
     }
 
-    /// Attempt to copy the currently displayed instant answer only if it matches `expected_revision`
-    /// and the active panel revision. Returns `false` for any superseded or missing answer.
+    /// Attempt to dispatch a copy of the currently displayed instant answer only if it matches
+    /// `expected_revision` and the active panel revision. Returns `false` for superseded/missing
+    /// answers or if the background action queue rejected the request.
     pub fn copy_answer_for_revision(
         &mut self,
         expected_revision: Revision,
@@ -262,11 +264,24 @@ impl Panel {
         if expected_revision != self.revision || self.answer_revision != Some(self.revision) {
             return false;
         }
-        let Some(answer) = self.results.answer.as_ref() else {
+        let Some(answer) = self.results.answer.clone() else {
             return false;
         };
         let copy_text = answer.copy.clone();
-        self.emit_answer_copy(self.revision, copy_text, cx);
+        let request = ActionRequest {
+            revision: self.revision,
+            action: ActionId::CopyAnswer,
+            target: ActionTarget::Answer(answer),
+        };
+        if let Some(sink) = &self.on_action
+            && !sink(&request)
+        {
+            self.status_notice = Some(l10n::text("action-dispatch-busy"));
+            cx.notify();
+            return false;
+        }
+        cx.emit(PanelEvent::Action(request));
+        self.emit_answer_copy_event(self.revision, copy_text, cx);
         true
     }
 
@@ -324,35 +339,78 @@ impl Panel {
         cx.emit(PanelEvent::Dismiss);
     }
 
-    pub(super) fn handle_slot_click(
+    /// Validate rendered `(revision, expected_id)` before selecting or double-click activating a row.
+    ///
+    /// Returns `false` without activating when background updates replaced the slot or bumped
+    /// the revision between render and click.
+    pub fn handle_row_click(
         &mut self,
-        slot_index: usize,
+        target: super::list::RowClickTarget,
         click_count: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        if slot_index != self.selected_slot {
-            self.select_slot(slot_index, cx);
+    ) -> bool {
+        if target.revision != self.revision {
+            self.focus_input(window, cx);
+            return false;
+        }
+        let matches_live = matches!(
+            self.results.slot(target.slot_index),
+            Some(Slot::Item(item)) if item.id == target.target_id
+        );
+        if !matches_live {
+            self.focus_input(window, cx);
+            return false;
+        }
+        if target.slot_index != self.selected_slot {
+            self.select_slot(target.slot_index, cx);
         }
         if click_count >= 2 {
             self.activate_selected(false, window, cx);
         }
         self.focus_input(window, cx);
+        true
     }
 
-    pub(super) fn emit_answer_copy(
+    pub(super) fn handle_answer_click(
         &mut self,
+        target: &super::instant::AnswerClickTarget,
+        click_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(answer) = self.results.answer.as_ref() else {
+            self.focus_input(window, cx);
+            return false;
+        };
+        if answer.input != target.input || answer.result != target.result {
+            self.focus_input(window, cx);
+            return false;
+        }
+        if self.selected_slot != 0 {
+            self.select_slot(0, cx);
+        }
+        if click_count >= 2 {
+            if target.revision != self.revision || !self.is_answer_current() {
+                self.focus_input(window, cx);
+                return false;
+            }
+            self.activate_selected(false, window, cx);
+        }
+        self.focus_input(window, cx);
+        true
+    }
+
+    pub(super) fn emit_answer_copy_event(
+        &self,
         revision: Revision,
         text: String,
         cx: &mut Context<Self>,
     ) {
-        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
         if let Some(sink) = &self.on_copy_answer {
             sink(revision, &text);
         }
-        self.status_notice = Some(l10n::text("answer-copied"));
         cx.emit(PanelEvent::CopyAnswer { revision, text });
-        cx.notify();
     }
 
     fn recompose(&mut self, keep_target: bool, cx: &mut Context<Self>) {

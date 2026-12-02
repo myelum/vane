@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -291,6 +291,7 @@ pub struct SearchCoordinator {
     cached_found: Found,
     results: Results,
     calc_outcome: Option<EvalOutcome>,
+    calculator_enabled: bool,
     provider_done: bool,
     calc_done: bool,
     search_cancel: Arc<AtomicBool>,
@@ -338,6 +339,7 @@ impl SearchCoordinator {
             cached_found: Found::default(),
             results: Results::default(),
             calc_outcome: None,
+            calculator_enabled: true,
             provider_done: true,
             calc_done: true,
             search_cancel: Arc::new(AtomicBool::new(false)),
@@ -370,6 +372,30 @@ impl SearchCoordinator {
         self.active_key = Some(key);
         self.start_new_revision();
         self.view_revision
+    }
+
+    /// Enable or disable inline calculator evaluation for subsequent and active queries.
+    pub fn set_calculator_enabled(&mut self, enabled: bool) {
+        if self.calculator_enabled == enabled {
+            return;
+        }
+        self.calculator_enabled = enabled;
+        if !enabled {
+            self.calc_cancel.store(true, Ordering::Release);
+            self.calc_done = true;
+            self.cached_found.answer = None;
+            self.calc_outcome = None;
+            self.recompose();
+        } else if self.active_key.is_some() {
+            self.start_new_revision();
+        }
+    }
+
+    /// Re-run providers and calculator for the active query (e.g. after provider toggles change).
+    pub fn resubmit_active(&mut self) {
+        if self.active_key.is_some() {
+            self.start_new_revision();
+        }
     }
 
     /// Switch the active scope for the current raw query.
@@ -541,6 +567,10 @@ impl SearchCoordinator {
     }
 
     fn dispatch_calc_job(&mut self) {
+        if !self.calculator_enabled {
+            self.calc_done = true;
+            return;
+        }
         let mode = match &self.active_intent {
             Intent::Calculate { expression } => Some(CalcMode::Explicit(expression.clone())),
             Intent::Find { term, .. } if !term.is_empty() => Some(CalcMode::Implicit(term.clone())),
@@ -666,32 +696,22 @@ fn apply_patch(found: &mut Found, patch: SearchPatch) {
     }
 }
 
-fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poison) => poison.into_inner(),
-    }
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn wait_unpoisoned<'a, T>(
-    condvar: &Condvar,
-    guard: std::sync::MutexGuard<'a, T>,
-) -> std::sync::MutexGuard<'a, T> {
-    match condvar.wait(guard) {
-        Ok(guard) => guard,
-        Err(poison) => poison.into_inner(),
-    }
+fn wait_unpoisoned<'a, T>(condvar: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+    condvar.wait(guard).unwrap_or_else(PoisonError::into_inner)
 }
 
 fn wait_timeout_unpoisoned<'a, T>(
     condvar: &Condvar,
-    guard: std::sync::MutexGuard<'a, T>,
+    guard: MutexGuard<'a, T>,
     timeout: Duration,
-) -> std::sync::MutexGuard<'a, T> {
-    match condvar.wait_timeout(guard, timeout) {
-        Ok((guard, _)) => guard,
-        Err(poison) => poison.into_inner().0,
-    }
+) -> MutexGuard<'a, T> {
+    condvar
+        .wait_timeout(guard, timeout)
+        .map_or_else(|poison| poison.into_inner().0, |(guard, _)| guard)
 }
 
 #[cfg(test)]

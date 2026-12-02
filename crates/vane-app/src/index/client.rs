@@ -325,6 +325,16 @@ impl IndexClient {
         self.refresh_status()
     }
 
+    /// Probe live service status and immediately release the pipe handle afterward.
+    ///
+    /// Prevents idle or Workbench status probes from retaining one of the 4 shared
+    /// `navo-index` named-pipe instances.
+    pub fn probe_status_and_release(&self) -> LinkStatus {
+        let status = self.reconnect();
+        self.on_hide();
+        status
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }

@@ -4,6 +4,7 @@
 //! Explorer-restart (`TaskbarCreated`) re-add, menu dispatch (`Open`, `Settings`, `Quit`),
 //! and idempotent removal on drop, paired with a Win32 `Shell_NotifyIconW` host on Windows.
 
+use std::cell::RefCell;
 use std::time::Instant;
 
 use vane_ui::summon::HostCommand;
@@ -175,11 +176,36 @@ impl<B: TrayBackend> Drop for TrayController<B> {
     }
 }
 
+/// Executes a modal context-menu callback without holding any mutable borrow of `slot`
+/// across the modal loop, then re-checks liveness before dispatching the selected command.
+///
+/// Used to enforce the Win32 `TrackPopupMenu` re-entrancy contract: nested window messages
+/// (`WM_SETTINGCHANGE`, `TaskbarCreated`, `WM_NCDESTROY`) may re-enter `tray_wnd_proc`
+/// while the popup menu is open and safely borrow or drop `slot`.
+pub fn run_modal_menu_without_borrow<B, F>(
+    slot: &RefCell<Option<TrayController<B>>>,
+    show_menu: F,
+) -> Option<TrayCommand>
+where
+    B: TrayBackend,
+    F: FnOnce() -> Option<TrayCommand>,
+{
+    let chosen = show_menu()?;
+    if let Ok(mut guard) = slot.try_borrow_mut()
+        && let Some(controller) = guard.as_mut()
+    {
+        controller.dispatch_command(chosen);
+        return Some(chosen);
+    }
+    None
+}
+
 #[cfg(windows)]
 pub use windows_impl::WindowsTray;
 
 #[cfg(windows)]
 mod windows_impl {
+    use std::cell::RefCell;
     use std::mem::size_of;
     use std::ptr;
     use std::sync::mpsc;
@@ -345,11 +371,11 @@ mod windows_impl {
             }
         };
 
-        let state = Box::new(TrayWindowState {
+        let state = Box::new(RefCell::new(TrayWindowState {
             taskbar_created_msg,
             controller: Some(controller),
             on_system_change,
-        });
+        }));
         let state_ptr = Box::into_raw(state);
         // SAFETY: `hwnd` is owned by this thread; `WM_NCDESTROY` frees `state_ptr` exactly once.
         unsafe {
@@ -409,87 +435,117 @@ mod windows_impl {
         Ok(hwnd)
     }
 
+    fn read_state_ptr(hwnd: HWND) -> *mut RefCell<TrayWindowState> {
+        // SAFETY: Reads back the `RefCell<TrayWindowState>` pointer stored in `GWLP_USERDATA`.
+        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<TrayWindowState> }
+    }
+
+    fn with_state_mut(hwnd: HWND, f: impl FnOnce(&mut TrayWindowState)) {
+        let ptr = read_state_ptr(hwnd);
+        if ptr.is_null() {
+            return;
+        }
+        // SAFETY: `ptr` is valid on this owning tray thread until `WM_NCDESTROY` clears
+        // `GWLP_USERDATA` and frees the `Box`; `RefCell::try_borrow_mut` forbids aliasing UB.
+        if let Ok(mut guard) = unsafe { &*ptr }.try_borrow_mut() {
+            f(&mut guard);
+        }
+    }
+
     unsafe extern "system" fn tray_wnd_proc(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        // SAFETY: Reads back the `TrayWindowState` pointer stored in `GWLP_USERDATA`.
-        let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayWindowState };
-        if !state_ptr.is_null() {
-            // SAFETY: Single-threaded Win32 window procedure on the owning tray thread.
-            let state = unsafe { &mut *state_ptr };
-            if msg == WM_NCDESTROY {
-                // SAFETY: Clears user data and frees `TrayWindowState` exactly once.
+        if msg == WM_CLOSE {
+            // SAFETY: No borrow of `TrayWindowState` is held while `DestroyWindow` delivers
+            // synchronous `WM_DESTROY` and `WM_NCDESTROY` messages.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return 0;
+        }
+        if msg == WM_NCDESTROY {
+            let state_ptr = read_state_ptr(hwnd);
+            if !state_ptr.is_null() {
+                // SAFETY: Clears user data first and frees `TrayWindowState` exactly once.
                 unsafe {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     drop(Box::from_raw(state_ptr));
                 }
-                return 0;
             }
-            if handle_tray_message(hwnd, msg, lparam, state) {
-                return 0;
-            }
+            return 0;
         }
-
-        // SAFETY: Delegates unhandled messages to default Win32 window procedure.
+        if handle_tray_message(hwnd, msg, lparam) {
+            return 0;
+        }
+        // SAFETY: Delegates unhandled messages to default Win32 window procedure with no borrows held.
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
-    fn handle_tray_message(
-        hwnd: HWND,
-        msg: u32,
-        lparam: LPARAM,
-        state: &mut TrayWindowState,
-    ) -> bool {
-        if msg == WM_CLOSE {
-            // SAFETY: Destroying `hwnd` triggers `WM_DESTROY` and `WM_NCDESTROY`.
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
-            return true;
+    fn remove_tray_icon(state: &mut TrayWindowState) {
+        if let Some(controller) = state.controller.as_mut() {
+            let _ = controller.remove();
         }
+    }
+
+    fn dispatch_tray_command(state: &mut TrayWindowState, cmd: TrayCommand) {
+        if let Some(controller) = state.controller.as_mut() {
+            controller.dispatch_command(cmd);
+        }
+    }
+
+    fn try_handle_taskbar_created(state: &mut TrayWindowState, msg: u32) -> bool {
+        if state.taskbar_created_msg == 0 || msg != state.taskbar_created_msg {
+            return false;
+        }
+        if let Some(controller) = state.controller.as_mut()
+            && let Err(error) = controller.handle_taskbar_created()
+        {
+            tracing::warn!(%error, "could not re-add tray icon after TaskbarCreated");
+        }
+        true
+    }
+
+    fn handle_tray_message(hwnd: HWND, msg: u32, lparam: LPARAM) -> bool {
         if msg == WM_DESTROY {
-            if let Some(controller) = state.controller.as_mut() {
-                let _ = controller.remove();
-            }
+            with_state_mut(hwnd, remove_tray_icon);
             // SAFETY: Exits the dedicated tray thread's `GetMessageW` loop cleanly.
             unsafe { PostQuitMessage(0) };
             return true;
         }
-        if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
-            if let Some(controller) = state.controller.as_mut()
-                && let Err(error) = controller.handle_taskbar_created()
-            {
-                tracing::warn!(%error, "could not re-add tray icon after TaskbarCreated");
-            }
-            return true;
-        }
         if msg == WM_TRAY_ICON {
-            handle_tray_icon_event(hwnd, lparam, state);
+            handle_tray_icon_event(hwnd, lparam);
             return true;
         }
         if matches!(
             msg,
             WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED
         ) {
-            (state.on_system_change)();
+            with_state_mut(hwnd, |state| (state.on_system_change)());
             return false;
         }
-        false
+        let mut handled_taskbar = false;
+        with_state_mut(hwnd, |state| {
+            handled_taskbar = try_handle_taskbar_created(state, msg);
+        });
+        handled_taskbar
     }
 
-    fn handle_tray_icon_event(hwnd: HWND, lparam: LPARAM, state: &mut TrayWindowState) {
-        let Some(controller) = state.controller.as_mut() else {
-            return;
-        };
+    fn handle_tray_icon_event(hwnd: HWND, lparam: LPARAM) {
         let event = (lparam as u32) & 0xFFFF;
         match event {
-            WM_LBUTTONUP | WM_LBUTTONDBLCLK => controller.dispatch_command(TrayCommand::Open),
+            WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                with_state_mut(hwnd, |state| {
+                    dispatch_tray_command(state, TrayCommand::Open)
+                });
+            }
             WM_RBUTTONUP | WM_CONTEXTMENU => {
+                // Hold ZERO references into `GWLP_USERDATA` across modal `TrackPopupMenu`,
+                // then re-read `GWLP_USERDATA` afterward in case `WM_NCDESTROY` arrived mid-menu.
                 if let Some(cmd) = show_context_menu(hwnd) {
-                    controller.dispatch_command(cmd);
+                    with_state_mut(hwnd, |state| dispatch_tray_command(state, cmd));
                 }
             }
             _ => {}

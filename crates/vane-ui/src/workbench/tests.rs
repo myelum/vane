@@ -277,7 +277,7 @@ async fn failed_hotkey_rebind_shows_visible_status_and_retains_working_binding(
     cx: &mut TestAppContext,
 ) {
     let initial = WorkbenchSnapshot {
-        active_hotkey: "Alt+Space".to_owned(),
+        active_hotkey: Some("Alt+Space".to_owned()),
         ..WorkbenchSnapshot::default()
     };
     let h = open_workbench(cx, initial, px(780.0), px(600.0));
@@ -297,11 +297,11 @@ async fn failed_hotkey_rebind_shows_visible_status_and_retains_working_binding(
         h.workbench.update(cx, |wb, cx| {
             wb.apply_update(
                 WorkbenchUpdate::HotkeyResult {
-                    active: "Alt+Space".to_owned(),
+                    active: Some("Alt+Space".to_owned()),
                     feedback: HotkeyRebindFeedback::Failed {
                         attempted: "Ctrl+Alt+Space".to_owned(),
-                        kept: "Alt+Space".to_owned(),
-                        detail: "hotkey is already registered by another application".to_owned(),
+                        kept: Some("Alt+Space".to_owned()),
+                        detail: "already in use by another app".to_owned(),
                     },
                 },
                 window,
@@ -313,7 +313,8 @@ async fn failed_hotkey_rebind_shows_visible_status_and_retains_working_binding(
 
     let state = h.with(cx, |_, cx| h.workbench.read(cx).state().clone());
     assert_eq!(
-        state.active_hotkey, "Alt+Space",
+        state.active_hotkey.as_deref(),
+        Some("Alt+Space"),
         "failed rebind must keep previous working hotkey"
     );
     let feedback_label = h
@@ -322,6 +323,29 @@ async fn failed_hotkey_rebind_shows_visible_status_and_retains_working_binding(
     assert!(
         feedback_label.contains("Ctrl+Alt+Space") && feedback_label.contains("Alt+Space"),
         "inline feedback must mention attempted failure and retained shortcut, got: {feedback_label}"
+    );
+
+    // Unregistered / unavailable hotkey renders localized Unavailable badge and kept: None feedback.
+    h.with(cx, |window, cx| {
+        h.workbench.update(cx, |wb, cx| {
+            wb.apply_update(
+                WorkbenchUpdate::HotkeyResult {
+                    active: None,
+                    feedback: HotkeyRebindFeedback::Failed {
+                        attempted: "Alt+Space".to_owned(),
+                        kept: None,
+                        detail: l10n::text("hotkey-err-already-registered"),
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    h.settle(cx);
+    assert_eq!(
+        h.label("workbench-active-hotkey", cx).as_deref(),
+        Some(l10n::text("workbench-hotkey-unavailable").as_str())
     );
 }
 
@@ -561,10 +585,12 @@ fn workbench_ftl_keys_exist_and_are_non_empty() {
         "workbench-card-hotkey-title",
         "workbench-card-hotkey-desc",
         "workbench-hotkey-current",
+        "workbench-hotkey-unavailable",
         "workbench-hotkey-placeholder",
         "workbench-hotkey-apply",
         "workbench-hotkey-saved",
         "workbench-hotkey-failed",
+        "workbench-hotkey-failed-none",
         "workbench-card-providers-title",
         "workbench-card-providers-desc",
         "workbench-provider-index",
@@ -575,6 +601,7 @@ fn workbench_ftl_keys_exist_and_are_non_empty() {
         "workbench-provider-content",
         "workbench-card-index-title",
         "workbench-card-index-desc",
+        "workbench-index-checking",
         "workbench-index-online",
         "workbench-index-building",
         "workbench-index-unknown-revision",
@@ -593,4 +620,35 @@ fn workbench_ftl_keys_exist_and_are_non_empty() {
             "missing or empty Workbench .ftl key: {key}"
         );
     }
+}
+
+#[gpui_kit::test]
+async fn workbench_window_slot_starts_checking_and_probes_index_on_first_open(
+    cx: &mut TestAppContext,
+) {
+    use super::WorkbenchWindowSlot;
+
+    let commands: Arc<Mutex<Vec<WorkbenchCommand>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&commands);
+    let initial = WorkbenchSnapshot::default();
+    assert_eq!(initial.index_status, WorkbenchIndexStatus::Checking);
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        prepare_theme(initial.appearance, cx);
+        let mut slot = WorkbenchWindowSlot::new(
+            initial,
+            Some(Arc::new(move |cmd| {
+                sink.lock().expect("commands lock").push(cmd);
+            })),
+        );
+        slot.open_or_focus(cx);
+    });
+    cx.run_until_parked();
+
+    let fired = commands.lock().expect("commands lock").clone();
+    assert!(
+        fired.contains(&WorkbenchCommand::RefreshIndexStatus),
+        "opening Workbench must trigger RefreshIndexStatus probe rather than claiming offline"
+    );
 }
