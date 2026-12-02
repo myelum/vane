@@ -9,10 +9,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, PoisonError, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use vane_core::actions::ActionRequest;
-use vane_core::query::{Command, FileTerms, Intent, Revision, Scope, TargetId};
+use vane_core::query::{Command, FileTerms, Intent, TargetId};
 use vane_core::rank::{
     Candidate, ContentSummary, Kind, SOURCE_CAP, Section, Target, rank_candidates,
 };
@@ -29,28 +29,10 @@ use crate::local::files::hits_to_items;
 use crate::local::roots::{ApprovedRoots, SystemPlaceholderDetector};
 use crate::local::{CoverageStatus, FileRouter};
 use crate::preview::PreviewLoader;
-use crate::search::{SearchCoordinator, SearchPatch, SearchProvider};
+use crate::search::{SearchPatch, SearchProvider};
 use crate::settings::{HotkeyRegistrar, ProviderToggles, SettingsController, SettingsEffects};
 
-const COORDINATOR_WAIT_SLICE: Duration = Duration::from_millis(25);
-
-/// Background message delivered to the resident search pump.
-#[derive(Debug, Clone)]
-pub enum SearchMsg {
-    /// Submit an edited query and scope from the launcher panel.
-    Query {
-        /// Active UI revision.
-        revision: Revision,
-        /// Raw query input text.
-        raw: String,
-        /// Selected scope strip filter.
-        scope: Scope,
-    },
-    /// Apply updated provider enable/disable toggles live (including Calculator Off).
-    SetToggles(ProviderToggles),
-    /// Launcher panel hid; release any held shared index pipe immediately.
-    PanelHidden,
-}
+pub use super::search_pump::{SearchMsg, run_search_pump};
 
 /// Background message delivered to the resident settings pump.
 #[derive(Debug, Clone)]
@@ -445,85 +427,6 @@ fn apply_settings_effects(
         .try_send(HostCommand::Workbench(WorkbenchUpdate::SyncSnapshot(
             effects.snapshot,
         )));
-}
-
-/// Run the background search pump connecting `SearchMsg` to `SearchCoordinator`.
-pub fn run_search_pump(
-    rx: mpsc::Receiver<SearchMsg>,
-    provider: Arc<dyn SearchProvider>,
-    file_router: Arc<FileRouter>,
-    initial_toggles: ProviderToggles,
-    updater: PanelUpdater,
-) {
-    let Ok(mut coordinator) = SearchCoordinator::new(provider) else {
-        tracing::warn!("could not start background SearchCoordinator");
-        return;
-    };
-    coordinator.set_calculator_enabled(initial_toggles.calculator);
-
-    let mut active_ui_revision = Revision(0);
-    loop {
-        while let Ok(msg) = rx.try_recv() {
-            handle_search_msg(
-                msg,
-                &mut coordinator,
-                &file_router,
-                &mut active_ui_revision,
-                &updater,
-            );
-        }
-        if coordinator.wait_next(COORDINATOR_WAIT_SLICE) && active_ui_revision.0 > 0 {
-            let _ = updater.try_send(PanelUpdate::Results {
-                revision: active_ui_revision,
-                results: coordinator.results().clone(),
-            });
-        }
-        if !coordinator.is_settled() {
-            continue;
-        }
-        let Ok(msg) = rx.recv() else {
-            break;
-        };
-        handle_search_msg(
-            msg,
-            &mut coordinator,
-            &file_router,
-            &mut active_ui_revision,
-            &updater,
-        );
-    }
-}
-
-fn handle_search_msg(
-    msg: SearchMsg,
-    coordinator: &mut SearchCoordinator,
-    file_router: &FileRouter,
-    active_ui_revision: &mut Revision,
-    updater: &PanelUpdater,
-) {
-    match msg {
-        SearchMsg::Query {
-            revision,
-            raw,
-            scope,
-        } => {
-            *active_ui_revision = revision;
-            let _ = coordinator.submit(&raw, scope);
-        }
-        SearchMsg::SetToggles(toggles) => {
-            coordinator.set_calculator_enabled(toggles.calculator);
-            coordinator.resubmit_active();
-            if active_ui_revision.0 > 0 {
-                let _ = updater.try_send(PanelUpdate::Results {
-                    revision: *active_ui_revision,
-                    results: coordinator.results().clone(),
-                });
-            }
-        }
-        SearchMsg::PanelHidden => {
-            file_router.on_hide();
-        }
-    }
 }
 
 /// Run the background preview loader pump until `rx` closes.

@@ -4,6 +4,7 @@
 //! never holds locks or blocks on search/calc), and optional non-blocking telemetry output.
 
 pub mod focus;
+mod search_pump;
 pub mod startup;
 #[cfg(windows)]
 pub mod windows;
