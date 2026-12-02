@@ -15,6 +15,9 @@ bundled assets from crates.io:
 2. GPUI (`gpui-pre` 0.3.12 and `gpui-pre-*` crates, transitive via `gpui-kit`)
    - Source: https://github.com/zed-industries/zed
    - License: Apache-2.0
+   - Local patch: `vendor/gpui-pre-windows` (minimal idle VSync-park patch on
+     `gpui-pre-windows` 0.3.12; see `vendor/gpui-pre-windows/PATCHES.md` and
+     `vendor/gpui-pre-windows/LICENSE-APACHE`)
 
 3. Lucide Icons (`1.43.0`, default component SVGs bundled via `gpui-kit-assets`)
    - Source: https://github.com/lucide-icons/lucide

@@ -153,9 +153,19 @@ impl Appearance {
     }
 
     /// Resolve GPUI's native `WindowBackgroundAppearance` respecting accessibility precedence.
+    ///
+    /// When the panel surface itself is forced to opaque matte (`effective_backdrop() == Opaque`)
+    /// while DWM composition is active (`backdrop_supported`), keep the DirectComposition clear
+    /// target transparent (`WindowBackgroundAppearance::Transparent`) so the 4 outer corners
+    /// outside the rounded panel border stay transparent instead of showing white clear pixels.
     #[must_use]
     pub const fn window_background(self) -> WindowBackgroundAppearance {
-        self.effective_backdrop().to_window_background()
+        match self.effective_backdrop() {
+            BackdropPreference::Opaque if self.accessibility.backdrop_supported => {
+                WindowBackgroundAppearance::Transparent
+            }
+            backdrop => backdrop.to_window_background(),
+        }
     }
 
     /// Resolve the active polarity against the current OS `system` polarity.

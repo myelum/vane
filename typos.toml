@@ -1,2 +1,2 @@
 [files]
-extend-exclude = ["target/", "*.png", "*.ttf"]
+extend-exclude = ["target/", "vendor/gpui-pre-windows/src/", "*.png", "*.ttf"]

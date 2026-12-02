@@ -13,6 +13,9 @@ publish = false
 fend-core = "=1.5.9"
 nucleo-matcher = "=0.3.1"
 
+[patch.crates-io]
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"

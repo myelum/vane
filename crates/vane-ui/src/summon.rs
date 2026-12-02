@@ -1051,7 +1051,10 @@ mod tests {
             };
             assert_eq!(hc.effective_backdrop(), BackdropPreference::Opaque);
             assert!(!hc.glass_active());
-            assert_eq!(hc.window_background(), WindowBackgroundAppearance::Opaque);
+            assert_eq!(
+                hc.window_background(),
+                WindowBackgroundAppearance::Transparent
+            );
 
             let rt = Appearance {
                 accessibility: SystemAccessibility {
@@ -1064,6 +1067,10 @@ mod tests {
             };
             assert_eq!(rt.effective_backdrop(), BackdropPreference::Opaque);
             assert!(!rt.glass_active());
+            assert_eq!(
+                rt.window_background(),
+                WindowBackgroundAppearance::Transparent
+            );
 
             let unsupported = Appearance {
                 accessibility: SystemAccessibility {
@@ -1076,6 +1083,10 @@ mod tests {
             };
             assert_eq!(unsupported.effective_backdrop(), BackdropPreference::Opaque);
             assert!(!unsupported.glass_active());
+            assert_eq!(
+                unsupported.window_background(),
+                WindowBackgroundAppearance::Opaque
+            );
         }
     }
 

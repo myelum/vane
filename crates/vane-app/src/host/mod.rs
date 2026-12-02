@@ -321,18 +321,80 @@ impl tracing::field::Visit for LineVisitor<'_> {
 
 static TELEMETRY_INSTALLED: OnceLock<()> = OnceLock::new();
 
+fn build_telemetry_subscriber<F>(
+    mut sink: F,
+) -> (AsyncTelemetrySubscriber, Option<thread::JoinHandle<()>>)
+where
+    F: FnMut(&str) + Send + 'static,
+{
+    let (tx, rx) = mpsc::sync_channel::<String>(TELEMETRY_CHANNEL_CAPACITY);
+    let join = thread::Builder::new()
+        .name("vane-telemetry".to_owned())
+        .spawn(move || {
+            for line in rx {
+                sink(&line);
+            }
+        })
+        .ok();
+    (AsyncTelemetrySubscriber { tx }, join)
+}
+
 fn install_stderr_telemetry_subscriber() {
     TELEMETRY_INSTALLED.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<String>(TELEMETRY_CHANNEL_CAPACITY);
-        let _ = thread::Builder::new()
-            .name("vane-telemetry".to_owned())
-            .spawn(move || {
-                let stderr = io::stderr();
-                for line in rx {
-                    let mut lock = stderr.lock();
-                    let _ = writeln!(lock, "{line}");
-                }
-            });
-        let _ = tracing::subscriber::set_global_default(AsyncTelemetrySubscriber { tx });
+        let (subscriber, _join) = build_telemetry_subscriber(|line| {
+            let stderr = io::stderr();
+            let mut lock = stderr.lock();
+            let _ = writeln!(lock, "{line}");
+            let _ = lock.flush();
+        });
+        let _ = tracing::subscriber::set_global_default(subscriber);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::build_telemetry_subscriber;
+
+    #[test]
+    fn telemetry_subscriber_flushes_vane_events_on_background_writer() {
+        let (line_tx, line_rx) = mpsc::channel();
+        let (subscriber, join) = build_telemetry_subscriber(move |line| {
+            let _ = line_tx.send(line.to_owned());
+        });
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(target: "other::target", ignored = true, "noise");
+            tracing::info!(
+                target: "vane::telemetry",
+                summon_seq = 1_u64,
+                kind = "cold",
+                hotkey_to_present_us = 4200_u128,
+                focus_granted = true,
+                "summon_presented"
+            );
+            let emitted = line_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("telemetry line should flush while resident runner is active");
+            assert!(emitted.starts_with("vane_telemetry "), "got: {emitted}");
+            assert!(emitted.contains("summon_seq=1"), "got: {emitted}");
+            assert!(emitted.contains("kind=cold"), "got: {emitted}");
+            assert!(
+                emitted.contains("hotkey_to_present_us=4200"),
+                "got: {emitted}"
+            );
+            assert!(emitted.contains("focus_granted=true"), "got: {emitted}");
+            assert!(emitted.contains("summon_presented"), "got: {emitted}");
+            assert!(
+                line_rx.try_recv().is_err(),
+                "non-telemetry targets must not be forwarded"
+            );
+        });
+
+        if let Some(handle) = join {
+            handle.join().expect("telemetry thread should exit cleanly");
+        }
+    }
 }

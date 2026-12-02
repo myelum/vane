@@ -67,6 +67,10 @@ where
             ExitCode::SUCCESS
         }
         Ok(CliAction::Launch { trace_stderr }) => {
+            // Release any locked stdio handles before launching so background telemetry writers
+            // (e.g. `vane-telemetry` locking stderr) can never deadlock against `main`.
+            drop(out);
+            drop(err);
             let env_trace = std::env::var_os("VANE_TRACE").is_some_and(|v| v != "0");
             launch(ResidentOptions {
                 trace_stderr: trace_stderr || env_trace,
@@ -81,25 +85,33 @@ where
     }
 }
 
+fn run_cli<I, S, F>(args: I, launch: F) -> ExitCode
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+    F: FnOnce(ResidentOptions),
+{
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    run(args, &mut stdout, &mut stderr, launch)
+}
+
 fn main() -> ExitCode {
-    let stdout = io::stdout();
-    let stderr = io::stderr();
-    run(
-        std::env::args().skip(1),
-        stdout.lock(),
-        stderr.lock(),
-        launch_resident,
-    )
+    run_cli(std::env::args().skip(1), launch_resident)
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::io::Write;
     use std::process::ExitCode;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
 
     use vane_app::host::ResidentOptions;
 
-    use super::{CliAction, parse_args, run};
+    use super::{CliAction, parse_args, run, run_cli};
 
     #[test]
     fn parses_version_help_trace_and_launch_flags() {
@@ -162,5 +174,41 @@ mod tests {
             String::from_utf8_lossy(&err).contains("--unknown"),
             "error message should name the rejected argument"
         );
+    }
+
+    #[test]
+    fn launch_does_not_hold_stderr_lock_across_resident_runner() {
+        let (tx, rx) = mpsc::channel();
+        let code = run_cli(["--trace"], |opts| {
+            assert!(opts.trace_stderr);
+            let writer = thread::spawn(move || {
+                let stderr = std::io::stderr();
+                let mut lock = stderr.lock();
+                let _ = lock.flush();
+                let _ = tx.send(());
+            });
+            rx.recv_timeout(Duration::from_millis(300))
+                .expect("telemetry thread must acquire stderr.lock() without deadlocking");
+            writer.join().expect("telemetry writer thread panicked");
+        });
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        // Even if a caller passes locked stdio handles to `run`, they are dropped before `launch`.
+        let (tx2, rx2) = mpsc::channel();
+        let stdout = std::io::stdout();
+        let stderr = std::io::stderr();
+        let code2 = run(["--trace"], stdout.lock(), stderr.lock(), |opts| {
+            assert!(opts.trace_stderr);
+            let writer = thread::spawn(move || {
+                let stderr = std::io::stderr();
+                let mut lock = stderr.lock();
+                let _ = lock.flush();
+                let _ = tx2.send(());
+            });
+            rx2.recv_timeout(Duration::from_millis(300))
+                .expect("run must drop locked stderr before invoking launch");
+            writer.join().expect("telemetry writer thread panicked");
+        });
+        assert_eq!(code2, ExitCode::SUCCESS);
     }
 }
