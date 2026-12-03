@@ -1,0 +1,206 @@
+name: release
+
+# Builds the `vane` release binary for x86_64 Windows and Linux, packages it with the licence files,
+# and publishes a GitHub Release with SHA256SUMS. Runs on a pushed `v*` tag, or manually with a `tag`
+# input: the release step then creates that tag on the run's commit. A tag containing `-` is a prerelease.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create on this commit, for example v0.1.0-pre.1"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # One run per tag; a release in progress is never cancelled half-published.
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # System libraries required for Linux GPUI desktop builds.
+  APT_BUILD_DEPS: >-
+    libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev
+    libfontconfig-dev libfreetype-dev libvulkan-dev libasound2-dev libzstd-dev
+
+jobs:
+  # Validates the tag before any long build runs. The raw value only ever reaches shell code through env.
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+    env:
+      RAW_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Validate tag
+        id: tag
+        run: |
+          set -euo pipefail
+          re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$'
+          if [[ ! "$RAW_TAG" =~ $re ]]; then
+            echo '::error::The tag must look like v1.2.3 or v1.2.3-pre.1.'
+            exit 1
+          fi
+          # A manual run creates the tag, so an existing tag could point at a different commit.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            if git ls-remote --exit-code --tags "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${RAW_TAG}" > /dev/null; then
+              rc=0
+            else
+              rc=$?
+            fi
+            if [[ "$rc" != 2 ]]; then
+              echo "::error::Tag ${RAW_TAG} already exists or could not be checked (git ls-remote exit ${rc})."
+              exit 1
+            fi
+          fi
+          prerelease=false
+          if [[ "$RAW_TAG" == *-* ]]; then prerelease=true; fi
+          {
+            echo "tag=$RAW_TAG"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    needs: [prepare]
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fb523f40495206854c36b250850817ae0f83e3d1 # 1.99.0
+      - name: Enable bundled rust-lld as lld-link
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sysroot = (rustc --print sysroot).Trim()
+          $rustLld = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
+          $dir = Join-Path $env:RUNNER_TEMP 'rust-lld-bin'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item -LiteralPath $rustLld -Destination (Join-Path $dir 'lld-link.exe') -Force
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $dir
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link'
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: release-win
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build vane
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & cargo build --locked --release -p vane-app --bin vane
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "vane-$env:TAG-windows-x64"
+          $stage = Join-Path $env:RUNNER_TEMP $name
+          New-Item -ItemType Directory -Force -Path $stage, dist | Out-Null
+          Copy-Item -LiteralPath 'target/release/vane.exe' -Destination $stage
+          foreach ($f in 'README.md', 'LICENSE-APACHE', 'LICENSE-MIT', 'NOTICE') {
+            if (Test-Path -LiteralPath $f) { Copy-Item -LiteralPath $f -Destination $stage }
+          }
+          Compress-Archive -LiteralPath $stage -DestinationPath "dist/$name.zip" -CompressionLevel Optimal
+          Get-ChildItem -LiteralPath dist | Format-Table Name, Length
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows-x64
+          path: dist/vane-${{ needs.prepare.outputs.tag }}-windows-x64.zip
+          retention-days: 3
+          if-no-files-found: error
+
+  build-linux:
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fb523f40495206854c36b250850817ae0f83e3d1 # 1.99.0
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086 # the package list is split on purpose
+          sudo apt-get install -y --no-install-recommends $APT_BUILD_DEPS
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: release-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build vane
+        run: cargo build --locked --release -p vane-app --bin vane
+      - name: Package
+        run: |
+          set -euo pipefail
+          name="vane-${TAG}-linux-x64"
+          stage="$RUNNER_TEMP/$name"
+          mkdir -p "$stage" dist
+          install -m 0755 target/release/vane "$stage/vane"
+          for f in README.md LICENSE-APACHE LICENSE-MIT NOTICE; do
+            if [[ -f "$f" ]]; then install -m 0644 "$f" "$stage/$f"; fi
+          done
+          tar --sort=name --owner=0 --group=0 --numeric-owner -czf "dist/$name.tar.gz" -C "$RUNNER_TEMP" "$name"
+          ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux-x64
+          path: dist/vane-${{ needs.prepare.outputs.tag }}-linux-x64.tar.gz
+          retention-days: 3
+          if-no-files-found: error
+
+  # Only this job can write to the repository, and it never checks out or runs repository code.
+  release:
+    needs: [prepare, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum -- "vane-${TAG}-windows-x64.zip" "vane-${TAG}-linux-x64.tar.gz" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          ls -l
+      - name: Create release
+        run: |
+          set -euo pipefail
+          args=(
+            "$TAG"
+            "dist/vane-${TAG}-windows-x64.zip"
+            "dist/vane-${TAG}-linux-x64.tar.gz"
+            dist/SHA256SUMS
+            --repo "$GITHUB_REPOSITORY"
+            --title "Vane ${TAG}"
+            --generate-notes
+          )
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            args+=(--target "$GITHUB_SHA")
+          else
+            args+=(--verify-tag)
+          fi
+          if [[ "$PRERELEASE" == true ]]; then args+=(--prerelease); fi
+          gh release create "${args[@]}"
