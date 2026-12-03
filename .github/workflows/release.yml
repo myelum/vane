@@ -2,7 +2,8 @@ name: release
 
 # Builds the `vane` release binary for x86_64 Windows and Linux, packages it with the licence files,
 # and publishes a GitHub Release with SHA256SUMS. Runs on a pushed `v*` tag, or manually with a `tag`
-# input: the release step then creates that tag on the run's commit. A tag containing `-` is a prerelease.
+# input (main only): the release step then creates that tag on the run's commit. A tag containing `-` is a
+# prerelease. Release builds use no cargo cache, so a poisoned cache cannot reach a public binary.
 on:
   push:
     tags: ["v*"]
@@ -44,9 +45,14 @@ jobs:
         id: tag
         run: |
           set -euo pipefail
-          re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$'
+          re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
           if [[ ! "$RAW_TAG" =~ $re ]]; then
             echo '::error::The tag must look like v1.2.3 or v1.2.3-pre.1.'
+            exit 1
+          fi
+          # A manual run publishes whatever commit it runs on, so only reviewed main may do that.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" != refs/heads/main ]]; then
+            echo '::error::Manual releases run only from main; dispatch with --ref main.'
             exit 1
           fi
           # A manual run creates the tag, so an existing tag could point at a different commit.
@@ -90,10 +96,6 @@ jobs:
           Copy-Item -LiteralPath $rustLld -Destination (Join-Path $dir 'lld-link.exe') -Force
           Add-Content -LiteralPath $env:GITHUB_PATH -Value $dir
           Add-Content -LiteralPath $env:GITHUB_ENV -Value 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link'
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: release-win
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build vane
         shell: pwsh
         run: |
@@ -136,10 +138,6 @@ jobs:
           sudo apt-get update
           # shellcheck disable=SC2086 # the package list is split on purpose
           sudo apt-get install -y --no-install-recommends $APT_BUILD_DEPS
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: release-linux
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build vane
         run: cargo build --locked --release -p vane-app --bin vane
       - name: Package
@@ -188,6 +186,18 @@ jobs:
       - name: Create release
         run: |
           set -euo pipefail
+          # Re-check right before creating: the tag may have appeared since `prepare` ran.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            if git ls-remote --exit-code --tags "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${TAG}" > /dev/null; then
+              rc=0
+            else
+              rc=$?
+            fi
+            if [[ "$rc" != 2 ]]; then
+              echo "::error::Tag ${TAG} already exists or could not be checked (git ls-remote exit ${rc})."
+              exit 1
+            fi
+          fi
           args=(
             "$TAG"
             "dist/vane-${TAG}-windows-x64.zip"
