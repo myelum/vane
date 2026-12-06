@@ -37,7 +37,7 @@ concurrency:
 
 jobs:
   check:
-    uses: myelum/ci/.github/workflows/rust-windows-check.yml@80526053e17e64af9d0b0d5415a4e096134ef8e7
+    uses: myelum/ci/.github/workflows/rust-windows-check.yml@5d853b59206784a172cc906b8ab86c4a7a4fab44
     with:
       packages: ${{ inputs.packages || '' }}
       shards: ${{ inputs.shards || 4 }}

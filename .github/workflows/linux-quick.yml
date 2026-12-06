@@ -15,14 +15,14 @@ concurrency:
 
 jobs:
   gate:
-    uses: myelum/ci/.github/workflows/rust-linux-gate.yml@80526053e17e64af9d0b0d5415a4e096134ef8e7
+    uses: myelum/ci/.github/workflows/rust-linux-gate.yml@5d853b59206784a172cc906b8ab86c4a7a4fab44
     with:
       linux-deps: true
       use-xtask-gate: true
       cache-key: linux-gate
 
   hygiene:
-    uses: myelum/ci/.github/workflows/hygiene-gate.yml@80526053e17e64af9d0b0d5415a4e096134ef8e7
+    uses: myelum/ci/.github/workflows/hygiene-gate.yml@5d853b59206784a172cc906b8ab86c4a7a4fab44
     with:
       check-plans: true
       max-commits: 1
