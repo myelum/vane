@@ -294,14 +294,14 @@ mod tests {
         // Worktree `.git` pointer files must be skipped.
         fs::write(
             dir.join(".git"),
-            "gitdir: /mnt/Sabrent/homelab/vane/.git/worktrees/vane-f3\n",
+            "gitdir: /mnt/work/vane/.git/worktrees/vane-f3\n",
         )
         .expect("write .git file");
         // Gitignored plans/ should be skipped.
         fs::create_dir_all(dir.join("plans")).expect("create plans");
         fs::write(
             dir.join("plans/notes.md"),
-            "sidewise navo-shell /mnt/Sabrent .crew D136a\n",
+            "sidewise navo-shell /mnt/work .crew D136a\n",
         )
         .expect("write ignored plan");
         // xtask test fixtures inside #[cfg(test)] are exempt.
@@ -328,7 +328,7 @@ mod tests {
         fs::write(
             dir.join("crates/vane-core/src/lib.rs"),
             "// Reference to Sidewise and navo-shell\n\
-             pub const A: &str = \"/mnt/Sabrent/homelab/.crew/vane\";\n\
+             pub const A: &str = \"/mnt/work/.crew/vane\";\n\
              // See decision D136a and D162.\n",
         )
         .expect("write leaking lib.rs");
